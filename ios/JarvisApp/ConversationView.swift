@@ -11,6 +11,7 @@ struct ConversationView: View {
     @State private var followsLatest = true
     @State private var isAtBottom = true
     @State private var detailsChanging = false
+    @State private var seekingLatest = false
     @State private var detailsRevision = 0
     @State private var position = ScrollPosition(idType: String.self)
     @State private var scrollPhase: ScrollPhase = .idle
@@ -93,12 +94,22 @@ struct ConversationView: View {
                 geometry.distanceFromLatest <= Self.latestTolerance
             } action: { _, atBottom in
                 isAtBottom = atBottom
+                if atBottom && seekingLatest && scrollPhase == .idle { seekingLatest = false }
                 // Streamed layout changes cannot reclaim a reader who has scrolled up.
-                if !detailsChanging && scrollPhase != .idle && scrollPhase != .animating { followsLatest = atBottom }
+                if !detailsChanging && !seekingLatest && scrollPhase != .idle && scrollPhase != .animating {
+                    followsLatest = atBottom
+                }
             }
-            .onScrollPhaseChange { _, phase, context in
+            .onScrollPhaseChange { old, phase, context in
                 scrollPhase = phase
                 isAtBottom = context.geometry.distanceFromLatest <= Self.latestTolerance
+                // A drag that starts after the tap takes the script back from the button.
+                if phase == .interacting && old != .interacting { seekingLatest = false }
+                if seekingLatest {
+                    if !isAtBottom && (phase == .idle || phase == .decelerating) { position.scrollTo(edge: .bottom) }
+                    else if isAtBottom && phase == .idle { seekingLatest = false }
+                    return
+                }
                 if phase == .idle && !detailsChanging { followsLatest = isAtBottom }
             }
         }
@@ -126,9 +137,20 @@ struct ConversationView: View {
         !isAtBottom && session.talk.state != .recording && session.talk.state != .paused && !session.hasComposerNotice
     }
 
+    /// A held drag keeps the script until the finger lifts; the phase handler then finishes the scroll.
     private func scrollToLatest() {
         followsLatest = true
-        withAnimation(.easeInOut(duration: 0.3)) { position.scrollTo(edge: .bottom) }
+        seekingLatest = true
+        switch scrollPhase {
+        case .interacting, .tracking:
+            return
+        case .decelerating:
+            // The glide's own position updates override an animated request, so a jump halts it first.
+            position.scrollTo(edge: .bottom)
+            Task { @MainActor in withAnimation(.easeInOut(duration: 0.3)) { position.scrollTo(edge: .bottom) } }
+        default:
+            withAnimation(.easeInOut(duration: 0.3)) { position.scrollTo(edge: .bottom) }
+        }
     }
 
     /// A message still on this phone, shown where the User's line will appear once Jarvis hears it.
@@ -188,7 +210,7 @@ struct ConversationView: View {
         } completion: {
             guard revision == detailsRevision else { return }
             detailsChanging = false
-            if scrollPhase == .idle { followsLatest = isAtBottom }
+            if scrollPhase == .idle && !seekingLatest { followsLatest = isAtBottom }
         }
     }
 }
