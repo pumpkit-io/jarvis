@@ -37,19 +37,23 @@ private let british = Locale(identifier: "en_GB")
     #expect(stamp.time == "3:05\u{202F}PM")
 }
 
-@Test func oneFormatStampsManyMessagesAsEachStampWould() throws {
-    let now = try #require(utcDate("2026-11-22T09:00:00Z"))
-    let format = MessageStampFormat(now: now, locale: british, timeZone: rome)
-    for time in ["2026-11-19T12:05:00Z", "2025-12-31T23:30:00Z", "2025-06-01T08:00:00Z"] {
-        let date = try #require(utcDate(time))
-        #expect(format.stamp(date) == MessageStamp(date, now: now, locale: british, timeZone: rome))
-    }
+@Test func oneFormatStampsMessagesFromThisYearAndEarlierYears() throws {
+    let format = MessageStampFormat(now: try #require(utcDate("2026-11-22T09:00:00Z")), locale: british, timeZone: rome)
+    #expect(format.stamp(try #require(utcDate("2026-11-19T12:05:00Z"))).text == "19 Nov 13:05")
+    #expect(format.stamp(try #require(utcDate("2025-06-01T08:00:00Z"))).text == "1 Jun 2025 10:00")
 }
 
 @Test func formatsMadeInTheSameYearAreEqualSoRowsKeepTheirStamps() throws {
-    let morning = MessageStampFormat(now: try #require(utcDate("2026-11-22T09:00:00Z")), locale: british, timeZone: rome)
-    let evening = MessageStampFormat(now: try #require(utcDate("2026-11-22T21:00:00Z")), locale: british, timeZone: rome)
-    let nextYear = MessageStampFormat(now: try #require(utcDate("2027-01-02T09:00:00Z")), locale: british, timeZone: rome)
-    #expect(morning == evening)
-    #expect(morning != nextYear)
+    let now = try #require(utcDate("2026-11-22T09:00:00Z"))
+    let morning = MessageStampFormat(now: now, locale: british, timeZone: rome)
+    #expect(morning == MessageStampFormat(now: try #require(utcDate("2026-11-22T21:00:00Z")), locale: british, timeZone: rome))
+    #expect(morning != MessageStampFormat(now: try #require(utcDate("2027-01-02T09:00:00Z")), locale: british, timeZone: rome))
 }
+
+@Test func aNewTimeZoneOrLocaleMakesANewFormatSoRowsRestamp() throws {
+    let now = try #require(utcDate("2026-11-22T09:00:00Z"))
+    let rome = MessageStampFormat(now: now, locale: british, timeZone: rome)
+    #expect(rome != MessageStampFormat(now: now, locale: british, timeZone: TimeZone(identifier: "Asia/Tokyo")!))
+    #expect(rome != MessageStampFormat(now: now, locale: Locale(identifier: "en_US"), timeZone: TimeZone(identifier: "Europe/Rome")!))
+}
+

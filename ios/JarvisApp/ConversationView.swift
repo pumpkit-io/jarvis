@@ -19,9 +19,6 @@ struct ConversationView: View {
     @State var expandedDetails: Set<String> = []
     private var theme: JarvisTheme { JarvisTheme() }
 
-    /// Messages, stamps, Play and Details use the system monospaced face.
-    private func mono(_ size: CGFloat) -> Font { .system(size: size, design: .monospaced) }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
@@ -228,8 +225,6 @@ private struct ScriptRow: View, Equatable {
             && lhs.stampFormat == rhs.stampFormat && lhs.sizes == rhs.sizes
     }
 
-    private func mono(_ size: CGFloat) -> Font { .system(size: size, design: .monospaced) }
-
     var body: some View {
         let stamp = row.date.map { stampFormat.stamp($0).text }
         if row.speaker == .user {
@@ -309,6 +304,9 @@ private struct ScriptRow: View, Equatable {
     }
 }
 
+/// Messages, stamps, Play and Details use the system monospaced face.
+private func mono(_ size: CGFloat) -> Font { .system(size: size, design: .monospaced) }
+
 /// Places a message's date and time above it, and puts the User's line in its bubble.
 private struct MessageFrame<Content: View>: View {
     let speaker: ConversationRow.Speaker
@@ -322,7 +320,7 @@ private struct MessageFrame<Content: View>: View {
         VStack(alignment: user ? .trailing : .leading, spacing: 6) {
             if let stamp {
                 Text(verbatim: stamp)
-                    .font(.system(size: stampSize, design: .monospaced))
+                    .font(mono(stampSize))
                     .foregroundStyle(theme.haze)
             }
             if user {
