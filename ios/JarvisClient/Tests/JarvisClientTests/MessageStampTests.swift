@@ -36,3 +36,23 @@ private let british = Locale(identifier: "en_GB")
     #expect(stamp.day == "Nov 19")
     #expect(stamp.time == "3:05\u{202F}PM")
 }
+
+@Test func oneFormatStampsMessagesFromThisYearAndEarlierYears() throws {
+    let format = MessageStampFormat(now: try #require(utcDate("2026-11-22T09:00:00Z")), locale: british, timeZone: rome)
+    #expect(format.stamp(try #require(utcDate("2026-11-19T12:05:00Z"))).text == "19 Nov 13:05")
+    #expect(format.stamp(try #require(utcDate("2025-06-01T08:00:00Z"))).text == "1 Jun 2025 10:00")
+}
+
+@Test func formatsMadeInTheSameYearAreEqualSoRowsKeepTheirStamps() throws {
+    let now = try #require(utcDate("2026-11-22T09:00:00Z"))
+    let morning = MessageStampFormat(now: now, locale: british, timeZone: rome)
+    #expect(morning == MessageStampFormat(now: try #require(utcDate("2026-11-22T21:00:00Z")), locale: british, timeZone: rome))
+    #expect(morning != MessageStampFormat(now: try #require(utcDate("2027-01-02T09:00:00Z")), locale: british, timeZone: rome))
+}
+
+@Test func aDifferentTimeZoneOrLocaleMakesADifferentFormat() throws {
+    let now = try #require(utcDate("2026-11-22T09:00:00Z"))
+    let rome = MessageStampFormat(now: now, locale: british, timeZone: rome)
+    #expect(rome != MessageStampFormat(now: now, locale: british, timeZone: TimeZone(identifier: "Asia/Tokyo")!))
+    #expect(rome != MessageStampFormat(now: now, locale: Locale(identifier: "en_US"), timeZone: TimeZone(identifier: "Europe/Rome")!))
+}

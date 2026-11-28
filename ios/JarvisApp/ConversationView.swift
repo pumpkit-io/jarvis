@@ -19,9 +19,6 @@ struct ConversationView: View {
     @State var expandedDetails: Set<String> = []
     private var theme: JarvisTheme { JarvisTheme() }
 
-    /// Messages, stamps, Play and Details use the system monospaced face.
-    private func mono(_ size: CGFloat) -> Font { .system(size: size, design: .monospaced) }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
@@ -60,11 +57,19 @@ struct ConversationView: View {
                             .padding(.top, 24)
                             .modifier(ScriptColumn())
                     }
+                    let stampFormat = MessageStampFormat()
+                    let playDisabled = !session.voiceOn || !session.connection.canSend
                     ForEach(session.conversation.rows) { row in
-                        scriptRow(row).modifier(ScriptColumn()).id(row.id)
+                        ScriptRow(row: row, playback: playback(for: row, disabled: playDisabled),
+                                  expanded: expandedDetails.contains(row.id), stampFormat: stampFormat,
+                                  sizes: .init(script: scriptSize, control: controlSize, stamp: stampSize),
+                                  play: { replyID in Task { await session.replay(replyID: replyID) } },
+                                  setExpanded: { setDetails(row.id, expanded: $0) })
+                            .equatable()
+                            .modifier(ScriptColumn()).id(row.id)
                     }
                     ForEach(session.outbox?.items ?? []) { item in
-                        queued(item).modifier(ScriptColumn()).id("outbox:\(item.id)")
+                        queued(item, stampFormat: stampFormat).modifier(ScriptColumn()).id("outbox:\(item.id)")
                     }
                 }
                 .scrollTargetLayout()
@@ -127,8 +132,8 @@ struct ConversationView: View {
     }
 
     /// A message still on this phone, shown where the User's line will appear once Jarvis hears it.
-    private func queued(_ item: OutboxItem) -> some View {
-        messageFrame(speaker: .user, date: item.recordedAt) {
+    private func queued(_ item: OutboxItem, stampFormat: MessageStampFormat) -> some View {
+        MessageFrame(speaker: .user, stamp: stampFormat.stamp(item.recordedAt).text, stampSize: stampSize) {
             VStack(alignment: .leading, spacing: 8) {
                 switch item.content {
                 case .line(let text): Text(verbatim: text).textSelection(.enabled)
@@ -155,101 +160,121 @@ struct ConversationView: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// Places a message's date and time above it, and puts the User's line in its bubble.
-    @ViewBuilder private func messageFrame<Content: View>(speaker: ConversationRow.Speaker, date: Date?,
-                                                         @ViewBuilder content: () -> Content) -> some View {
-        let user = speaker == .user
-        VStack(alignment: user ? .trailing : .leading, spacing: 6) {
-            stamp(date)
-            if user { userBubble(content: content) } else { content() }
+    /// What a row needs from playback; only the reply being spoken carries its sentences, so other rows compare equal.
+    private func playback(for row: ConversationRow, disabled: Bool) -> RowPlayback {
+        guard row.id.hasPrefix("reply:") else { return RowPlayback() }
+        let replyID = String(row.id.dropFirst(6))
+        var result = RowPlayback()
+        if session.playback.missedReplies.contains(replyID) && session.playback.replyID != replyID {
+            result.replyID = replyID
+            result.disabled = disabled
+            result.message = session.replayMessages[replyID] ?? session.playback.messages[replyID]
         }
-        .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
+        if session.playback.replyID == replyID, let sentence = session.playback.sentence {
+            result.sentence = sentence
+            result.completedSentences = session.playback.completedSentences
+        }
+        return result
     }
 
-    @ViewBuilder private func stamp(_ date: Date?) -> some View {
-        if let date {
-            Text(verbatim: MessageStamp(date).text)
-                .font(mono(stampSize))
-                .foregroundStyle(theme.haze)
+    private func setDetails(_ id: String, expanded: Bool) {
+        guard expanded != expandedDetails.contains(id) else { return }
+        detailsRevision += 1
+        let revision = detailsRevision
+        detailsChanging = true
+        followsLatest = false
+        withAnimation(.default, completionCriteria: .removed) {
+            if expanded { expandedDetails.insert(id) } else { expandedDetails.remove(id) }
+        } completion: {
+            guard revision == detailsRevision else { return }
+            detailsChanging = false
+            if scrollPhase == .idle { followsLatest = isAtBottom }
         }
     }
+}
 
-    private func userBubble<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .foregroundStyle(theme.frost)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(theme.deep, in: RoundedRectangle(cornerRadius: 20))
-            .frame(maxWidth: .infinity, alignment: .trailing)
+private struct RowPlayback: Equatable {
+    /// Set while the reply was missed and is not playing, which offers Play.
+    var replyID: String?
+    var disabled = false
+    var message: String?
+    var sentence: String?
+    var completedSentences: [String] = []
+}
+
+private struct ScriptSizes: Equatable {
+    let script: CGFloat
+    let control: CGFloat
+    let stamp: CGFloat
+}
+
+/// One message of the script, compared by value so the conversation's scroll state never rebuilds it.
+/// The closures are left out of the comparison: they only reach the session and the parent's state by row ID.
+private struct ScriptRow: View, Equatable {
+    let row: ConversationRow
+    let playback: RowPlayback
+    let expanded: Bool
+    let stampFormat: MessageStampFormat
+    let sizes: ScriptSizes
+    let play: (String) -> Void
+    let setExpanded: (Bool) -> Void
+    private let theme = JarvisTheme()
+
+    nonisolated static func == (lhs: ScriptRow, rhs: ScriptRow) -> Bool {
+        lhs.row == rhs.row && lhs.playback == rhs.playback && lhs.expanded == rhs.expanded
+            && lhs.stampFormat == rhs.stampFormat && lhs.sizes == rhs.sizes
     }
 
-    @ViewBuilder private func scriptRow(_ row: ConversationRow) -> some View {
+    var body: some View {
+        let stamp = row.date.map { stampFormat.stamp($0).text }
         if row.speaker == .user {
             VStack(alignment: .leading, spacing: 12) {
                 if !row.text.isEmpty {
-                    messageFrame(speaker: .user, date: row.date) {
+                    MessageFrame(speaker: .user, stamp: stamp, stampSize: sizes.stamp) {
                         Text(verbatim: row.text)
-                            .font(mono(controlSize))
+                            .font(mono(sizes.control))
                             .lineSpacing(2)
                             .textSelection(.enabled)
                     }
                 }
-                rowControls(row)
+                controls
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        } else if !row.text.isEmpty || showsPlay(row) || !row.details.isEmpty {
-            messageFrame(speaker: row.speaker, date: row.date) {
+        } else if !row.text.isEmpty || playback.replyID != nil || !row.details.isEmpty {
+            MessageFrame(speaker: row.speaker, stamp: stamp, stampSize: sizes.stamp) {
                 VStack(alignment: .leading, spacing: 12) {
                     if !row.text.isEmpty {
-                        Text(spokenText(row))
-                            .font(mono(scriptSize))
+                        Text(spokenText)
+                            .font(mono(sizes.script))
                             .lineSpacing(5)
                             .foregroundStyle(theme.frost)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
-                    rowControls(row)
+                    controls
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
 
-    private func showsPlay(_ row: ConversationRow) -> Bool {
-        row.id.hasPrefix("reply:") && session.playback.missedReplies.contains(String(row.id.dropFirst(6)))
-            && session.playback.replyID != String(row.id.dropFirst(6))
-    }
-
-    @ViewBuilder private func rowControls(_ row: ConversationRow) -> some View {
-        if showsPlay(row) {
-            Button("Play") { Task { await session.replay(replyID: String(row.id.dropFirst(6))) } }
+    @ViewBuilder private var controls: some View {
+        if let replyID = playback.replyID {
+            Button("Play") { play(replyID) }
                 .buttonStyle(.plain)
-                .font(mono(controlSize))
+                .font(mono(sizes.control))
                 .foregroundStyle(theme.haze)
                 .underline()
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
-                .disabled(!session.voiceOn || !session.connection.canSend)
+                .disabled(playback.disabled)
                 .accessibilityLabel("Play reply")
-            if let message = session.replayMessages[String(row.id.dropFirst(6))] ?? session.playback.messages[String(row.id.dropFirst(6))] {
-                Text(message).font(mono(controlSize)).foregroundStyle(theme.haze)
+            if let message = playback.message {
+                Text(message).font(mono(sizes.control)).foregroundStyle(theme.haze)
             }
         }
         if !row.details.isEmpty {
-            DisclosureGroup(isExpanded: Binding(get: { expandedDetails.contains(row.id) }, set: { expanded in
-                guard expanded != expandedDetails.contains(row.id) else { return }
-                detailsRevision += 1
-                let revision = detailsRevision
-                detailsChanging = true
-                followsLatest = false
-                withAnimation(.default, completionCriteria: .removed) {
-                    if expanded { expandedDetails.insert(row.id) } else { expandedDetails.remove(row.id) }
-                } completion: {
-                    guard revision == detailsRevision else { return }
-                    detailsChanging = false
-                    if scrollPhase == .idle { followsLatest = isAtBottom }
-                }
-            })) {
+            DisclosureGroup(isExpanded: Binding(get: { expanded }, set: setExpanded)) {
                 ForEach(row.details) { detail in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(verbatim: detail.title).fontWeight(.semibold)
@@ -259,18 +284,17 @@ struct ConversationView: View {
                     .padding(.vertical, 8)
                 }
             } label: { Text("Details").frame(minHeight: 44) }
-            .font(mono(controlSize))
+            .font(mono(sizes.control))
             .foregroundStyle(theme.haze)
             .tint(theme.haze)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func spokenText(_ row: ConversationRow) -> AttributedString {
-        guard row.id == session.playback.replyID.map({ "reply:\($0)" }),
-              let sentence = session.playback.sentence else { return AttributedString(row.text) }
+    private var spokenText: AttributedString {
+        guard let sentence = playback.sentence else { return AttributedString(row.text) }
         var cursor = row.text.startIndex
-        for completed in session.playback.completedSentences {
+        for completed in playback.completedSentences {
             if let range = row.text.range(of: completed, range: cursor..<row.text.endIndex) { cursor = range.upperBound }
         }
         guard let range = row.text.range(of: sentence, range: cursor..<row.text.endIndex) else { return AttributedString(row.text) }
@@ -278,7 +302,40 @@ struct ConversationView: View {
         marked.underlineStyle = .single
         return AttributedString(row.text[..<range.lowerBound]) + marked + AttributedString(row.text[range.upperBound...])
     }
+}
 
+/// Messages, stamps, Play and Details use the system monospaced face.
+private func mono(_ size: CGFloat) -> Font { .system(size: size, design: .monospaced) }
+
+/// Places a message's date and time above it, and puts the User's line in its bubble.
+private struct MessageFrame<Content: View>: View {
+    let speaker: ConversationRow.Speaker
+    let stamp: String?
+    let stampSize: CGFloat
+    @ViewBuilder let content: Content
+    private let theme = JarvisTheme()
+
+    var body: some View {
+        let user = speaker == .user
+        VStack(alignment: user ? .trailing : .leading, spacing: 6) {
+            if let stamp {
+                Text(verbatim: stamp)
+                    .font(mono(stampSize))
+                    .foregroundStyle(theme.haze)
+            }
+            if user {
+                content
+                    .foregroundStyle(theme.frost)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(theme.deep, in: RoundedRectangle(cornerRadius: 20))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            } else {
+                content
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: user ? .trailing : .leading)
+    }
 }
 
 /// Telegram's scroll-to-bottom button: a round, blurred dark disc with a down chevron, the size of the Talk key at rest.
