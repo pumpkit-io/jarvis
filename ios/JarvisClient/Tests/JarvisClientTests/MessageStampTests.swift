@@ -50,10 +50,9 @@ private let british = Locale(identifier: "en_GB")
     #expect(morning != MessageStampFormat(now: try #require(utcDate("2027-01-02T09:00:00Z")), locale: british, timeZone: rome))
 }
 
-@Test func aNewTimeZoneOrLocaleMakesANewFormatSoRowsRestamp() throws {
+@Test func aDifferentTimeZoneOrLocaleMakesADifferentFormat() throws {
     let now = try #require(utcDate("2026-11-22T09:00:00Z"))
     let rome = MessageStampFormat(now: now, locale: british, timeZone: rome)
     #expect(rome != MessageStampFormat(now: now, locale: british, timeZone: TimeZone(identifier: "Asia/Tokyo")!))
     #expect(rome != MessageStampFormat(now: now, locale: Locale(identifier: "en_US"), timeZone: TimeZone(identifier: "Europe/Rome")!))
 }
-
