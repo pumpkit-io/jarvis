@@ -8,7 +8,7 @@ This changes ADR 0025 in one respect: while Live mode is on, audio goes up conti
 
 The User decided this on 2026-11-23.
 
-Since ADR 0032, Live mode's session ducks other audio instead of stopping it, and records from the iPhone's microphone while AirPods stay in A2DP.
+Since ADR 0032, Live mode's session ducks other audio instead of stopping it and records from the iPhone's microphone. iOS's echo cancellation runs only while the iPhone's own speaker plays: with AirPods or headphones, Live mode turns it off so they stay in A2DP.
 
 ## Considered Options
 
@@ -19,5 +19,5 @@ Since ADR 0032, Live mode's session ducks other audio instead of stopping it, an
 
 - Live mode works only while the Mac's Hub is reachable. While it is not, the phone drops its audio rather than queueing it, and listening resumes on reconnect.
 - Uncompressed audio costs about 32 KB a second, roughly 115 MB an hour of Live mode on cellular. Compressing it is later work.
-- Echo handling on the phone rests on iOS's echo cancellation, which has not yet been measured with the Barge-in judge.
+- Echo handling on the phone rests on iOS's echo cancellation, which has not yet been measured with the Barge-in judge. With AirPods or headphones it is off, and the Hub hears the iPhone's microphone without it.
 - Keeping the WebSocket open with the screen locked uses the app's audio background mode, costs battery and shows the orange microphone indicator.

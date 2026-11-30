@@ -8,7 +8,7 @@ import Observation
     func start(frames: @escaping @Sendable (Data) -> Void) throws
     func stop()
     var onFailure: (@MainActor () -> Void)? { get set }
-    /// Plays through the capture's voice-processing engine, so iOS cancels it as echo; nil while capture is stopped.
+    /// Plays through the capture's engine, so voice processing, when on, cancels it as echo; nil while capture is stopped.
     var speechOutput: (any SpeechOutput)? { get }
 }
 
@@ -300,50 +300,151 @@ private struct LiveFrame: Sendable {
     }
 }
 
-/// Captures with iOS voice processing on and plays replies through the same engine, whose output is the echo reference.
+/// Voice processing cancels the reply's echo, but its `voiceChat` route has no A2DP output, so AirPods fall back to the iPhone's speaker.
+enum LiveEchoCancellation {
+    /// Only the iPhone's own outputs reach its microphone loudly enough to need it.
+    static func wanted(outputs: [AudioOutput]) -> Bool {
+        !outputs.isEmpty && outputs.allSatisfy { $0 != .external }
+    }
+    /// A new device may be AirPods that voice processing's route hides, so with it on, only a rebuild without it shows the route.
+    static func needsRebuild(voiceProcessing: Bool, outputs: [AudioOutput], newDevice: Bool) -> Bool {
+        voiceProcessing ? newDevice || !wanted(outputs: outputs) : wanted(outputs: outputs)
+    }
+}
+
+@MainActor protocol LiveSpeechOutput: SpeechOutput {
+    /// True from the first clip until `stop()`.
+    var playing: Bool { get }
+    /// Runs once at the next `stop()`.
+    var whenStopped: (() -> Void)? { get set }
+}
+
+extension NativeSpeechOutput: LiveSpeechOutput {}
+
+/// One Live mode engine: the microphone tap, and the reply player on the same output.
+@MainActor protocol LiveAudioEngine: AnyObject {
+    var voiceProcessing: Bool { get }
+    var speech: any LiveSpeechOutput { get }
+    var isRunning: Bool { get }
+    /// Replaces any tap with `tap` and starts the engine if it is not running.
+    func capture(_ tap: @escaping AVAudioNodeTapBlock) throws
+    func removeTap()
+    /// Stops the engine with voice processing off, so the session can leave `voiceChat`.
+    func stop()
+    /// `changed` runs on the main actor each time iOS reconfigures the engine, which can stop it.
+    func observeConfigurationChanges(_ changed: @escaping @MainActor @Sendable () -> Void)
+}
+
+@MainActor final class NativeLiveEngine: LiveAudioEngine {
+    private let engine = AVAudioEngine()
+    private var configurationObserver: AnyCancellable?
+    let voiceProcessing: Bool
+    let speech: any LiveSpeechOutput
+    var isRunning: Bool { engine.isRunning }
+
+    init(voiceProcessing: Bool) throws {
+        self.voiceProcessing = voiceProcessing
+        if voiceProcessing { try engine.inputNode.setVoiceProcessingEnabled(true) }
+        speech = NativeSpeechOutput(sharing: engine)
+    }
+
+    func capture(_ tap: @escaping AVAudioNodeTapBlock) throws {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil, block: tap)
+        guard !engine.isRunning else { return }
+        if voiceProcessing {
+            // Voice processing ducks other audio hard by default; the session's own duck is the level the User chose.
+            engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: true, duckingLevel: .min)
+        }
+        engine.prepare()
+        do { try engine.start() } catch { engine.inputNode.removeTap(onBus: 0); throw error }
+    }
+
+    func removeTap() { engine.inputNode.removeTap(onBus: 0) }
+
+    func stop() {
+        configurationObserver?.cancel(); configurationObserver = nil
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        if voiceProcessing { try? engine.inputNode.setVoiceProcessingEnabled(false) }
+    }
+
+    func observeConfigurationChanges(_ changed: @escaping @MainActor @Sendable () -> Void) {
+        configurationObserver = NativeLiveCaptureSource.observeConfigurationChanges(of: engine, changed: changed)
+    }
+}
+
+/// Captures and plays replies through one engine, with voice processing only while the iPhone's own outputs play (ADR 0032).
 @MainActor public final class NativeLiveCaptureSource: LiveCaptureSource {
     private let session: NativeTalkAudioSession
-    private var engine: AVAudioEngine?
-    private var speech: NativeSpeechOutput?
+    private let makeEngine: @MainActor (_ voiceProcessing: Bool) throws -> any LiveAudioEngine
+    private var engine: (any LiveAudioEngine)?
     private var capturing = false
+    /// The route wants the other voice-processing setting once no reply plays on the engine.
+    private var rebuildPending = false
     private var frames: (@Sendable (Data) -> Void)?
-    private var configurationObserver: AnyCancellable?
+    private var routeObserver: AnyCancellable?
     private var generation = UUID()
     public var onFailure: (@MainActor () -> Void)?
-    public init(session: NativeTalkAudioSession) { self.session = session }
-    public var speechOutput: (any SpeechOutput)? { capturing ? speech : nil }
+    public convenience init(session: NativeTalkAudioSession) {
+        self.init(session: session, makeEngine: { try NativeLiveEngine(voiceProcessing: $0) })
+    }
+    init(session: NativeTalkAudioSession, makeEngine: @escaping @MainActor (_ voiceProcessing: Bool) throws -> any LiveAudioEngine) {
+        self.session = session; self.makeEngine = makeEngine
+    }
+    public var speechOutput: (any SpeechOutput)? { capturing ? engine?.speech : nil }
 
     public func start(frames: @escaping @Sendable (Data) -> Void) throws {
         guard !capturing else { throw HubProtocolError.invalidFrame }
         let handler = try Self.makeTapHandler(frames: frames)
-        self.frames = frames
         if let engine {
             // The last capture's engine is still playing a reply, so capture resumes on it.
-            speech?.whenStopped = nil
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil, block: handler)
-            capturing = true
-            if !engine.isRunning { engine.prepare(); try engine.start() }
+            try engine.capture(handler)
+            self.frames = frames; capturing = true
             return
         }
         try session.activateLive()
-        let engine = AVAudioEngine(), owner = UUID()
+        do { try build(frames: frames, tap: handler) } catch { shutDown(); throw error }
+        #if os(iOS)
+        routeObserver = Self.observeRouteChanges { [weak self] newDevice in self?.routeChanged(newDevice: newDevice) }
+        #endif
+    }
+
+    /// Reads the route in mode `default`, where voice processing cannot hide AirPods, and starts an engine that suits it.
+    private func build(frames: @escaping @Sendable (Data) -> Void, tap: @escaping AVAudioNodeTapBlock) throws {
+        let voiceProcessing = LiveEchoCancellation.wanted(outputs: session.liveOutputsInDefaultMode())
+        let engine = try makeEngine(voiceProcessing), owner = UUID()
         self.engine = engine; generation = owner
-        configurationObserver = Self.observeConfigurationChanges(of: engine) { [weak self] in
-            self?.configurationChanged(owner: owner)
+        engine.observeConfigurationChanges { [weak self] in self?.configurationChanged(owner: owner) }
+        try engine.capture(tap)
+        self.frames = frames; capturing = true
+        log("Live engine started")
+    }
+
+    func routeChanged(newDevice: Bool) {
+        guard capturing, let engine else { return }
+        let outputs = session.liveOutputs()
+        log("route changed\(newDevice ? ", new device" : "")")
+        guard LiveEchoCancellation.needsRebuild(voiceProcessing: engine.voiceProcessing, outputs: outputs, newDevice: newDevice) else { return }
+        rebuildPending = true
+        // A reply keeps the engine it started on, so the rebuild waits for it rather than cutting it off.
+        if engine.speech.playing { whenSpeechStops(engine); log("rebuild waits for the reply") } else { rebuild() }
+    }
+
+    private func rebuild() {
+        guard capturing, let frames, let engine else { return }
+        rebuildPending = false
+        engine.stop(); self.engine = nil
+        do { try build(frames: frames, tap: Self.makeTapHandler(frames: frames)) }
+        catch { shutDown(); onFailure?() }
+    }
+
+    private func whenSpeechStops(_ engine: any LiveAudioEngine) {
+        let owner = generation
+        engine.speech.whenStopped = { [weak self] in
+            guard let self, self.generation == owner else { return }
+            if !self.capturing { self.shutDown() } else if self.rebuildPending { self.rebuild() }
         }
-        do {
-            try engine.inputNode.setVoiceProcessingEnabled(true)
-            // Voice processing ducks other audio hard by default; the session's own duck is the level the User chose.
-            engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: true, duckingLevel: .min)
-            speech = NativeSpeechOutput(sharing: engine)
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil, block: handler)
-            engine.prepare()
-            try engine.start()
-        } catch {
-            engine.inputNode.removeTap(onBus: 0); shutDown()
-            throw error
-        }
-        capturing = true
     }
 
     // The notification's sink must not inherit the main actor: the engine calls it on its own queue.
@@ -355,15 +456,23 @@ private struct LiveFrame: Sendable {
             }
     }
 
+    #if os(iOS)
+    nonisolated static func observeRouteChanges(_ changed: @escaping @MainActor @Sendable (_ newDevice: Bool) -> Void) -> AnyCancellable {
+        NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)
+            .sink { note in
+                let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+                let newDevice = reason == AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue
+                Task { @MainActor in changed(newDevice) }
+            }
+    }
+    #endif
+
     private func configurationChanged(owner: UUID) {
         guard generation == owner, capturing, let engine, !engine.isRunning, let frames else { return }
         // iOS stops the engine on a hardware format change; a fresh tap also resets the PCM converter's format.
-        engine.inputNode.removeTap(onBus: 0)
         do {
-            let handler = try Self.makeTapHandler(frames: frames)
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil, block: handler)
-            engine.prepare()
-            try engine.start()
+            try engine.capture(Self.makeTapHandler(frames: frames))
+            log("Live engine restarted after a configuration change")
         } catch {
             shutDown(); onFailure?()
         }
@@ -377,18 +486,23 @@ private struct LiveFrame: Sendable {
     }
 
     public func stop() {
-        guard capturing, let engine, let speech else { return }
+        guard capturing, let engine else { return }
         capturing = false; frames = nil
-        engine.inputNode.removeTap(onBus: 0)
+        engine.removeTap()
         // A reply playing on this engine keeps it running until the reply stops, so turning Live mode off does not cut it.
-        if speech.playing { speech.whenStopped = { [weak self] in self?.shutDown() } } else { shutDown() }
+        if engine.speech.playing { whenSpeechStops(engine) } else { shutDown() }
     }
 
     private func shutDown() {
-        capturing = false; frames = nil; generation = UUID()
-        configurationObserver?.cancel(); configurationObserver = nil
-        engine?.stop(); engine = nil; speech = nil
+        capturing = false; frames = nil; rebuildPending = false; generation = UUID()
+        routeObserver?.cancel(); routeObserver = nil
+        engine?.stop(); engine = nil
         session.releaseLive()
+    }
+
+    private func log(_ event: String) {
+        let voiceProcessing = engine?.voiceProcessing == true ? "on" : "off", session = session.describeLive()
+        TalkAudioLog.log.notice("\(event, privacy: .public); voice processing \(voiceProcessing, privacy: .public); \(session, privacy: .public)")
     }
 }
 

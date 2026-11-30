@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 
 @MainActor public protocol TalkAudioSession: AnyObject {
     /// Claims the session for a Talk and returns at once. On the audio queue it activates the session and then runs `start`; if either throws, it deactivates there and `failed` runs on the main actor.
@@ -13,6 +14,14 @@ import Foundation
 /// The audio session setups the app uses; each maps to one category, mode and option set.
 enum AudioSessionSetup: Equatable, Sendable { case recording, playback }
 
+/// An output port as Live mode's echo cancellation sees it.
+enum AudioOutput: Equatable, Sendable { case builtInSpeaker, builtInReceiver, external }
+
+/// Session changes behind Live mode's voice processing, for checking a route on a device in Console.
+enum TalkAudioLog {
+    static let log = Logger(subsystem: "io.pumpkit.jarvis", category: "TalkAudio")
+}
+
 /// The seam to `AVAudioSession`, so tests can check which calls a press, a release and a reply make and where they run.
 /// Every call runs on `NativeTalkAudioSession`'s audio queue, never on the main thread.
 protocol AudioSessionDriver: Sendable {
@@ -20,6 +29,11 @@ protocol AudioSessionDriver: Sendable {
     func activate(_ setup: AudioSessionSetup) throws
     /// Deactivates with `notifyOthersOnDeactivation`, which ends the duck and lets an app the session interrupted resume.
     func deactivate()
+    func outputs() -> [AudioOutput]
+    /// Voice processing leaves the active session in `voiceChat`, whose route has no A2DP output; this puts it back in `default`.
+    func restoreDefaultMode()
+    /// Category, mode, options and route of the session, for the log.
+    func describe() -> String
 }
 
 final class NativeAudioSessionDriver: AudioSessionDriver {
@@ -42,6 +56,36 @@ final class NativeAudioSessionDriver: AudioSessionDriver {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         #endif
     }
+    func outputs() -> [AudioOutput] {
+        #if os(iOS)
+        AVAudioSession.sharedInstance().currentRoute.outputs.map {
+            switch $0.portType {
+            case .builtInSpeaker: .builtInSpeaker
+            case .builtInReceiver: .builtInReceiver
+            default: .external
+            }
+        }
+        #else
+        []
+        #endif
+    }
+    func restoreDefaultMode() {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        if session.mode != .default { try? session.setMode(.default) }
+        #endif
+    }
+    func describe() -> String {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance(), route = session.currentRoute
+        // Port types only: a port's name can carry the owner's name.
+        func ports(_ list: [AVAudioSessionPortDescription]) -> String { list.map(\.portType.rawValue).joined(separator: ",") }
+        return "\(session.category.rawValue)/\(session.mode.rawValue) options 0x\(String(session.categoryOptions.rawValue, radix: 16)); "
+            + "out [\(ports(route.outputs))] in [\(ports(route.inputs))]"
+        #else
+        ""
+        #endif
+    }
 }
 
 /// Whether the session is active, known only on the audio queue, where every driver call runs.
@@ -53,6 +97,9 @@ private final class AudioHardware: @unchecked Sendable {
         try driver.activate(setup)
         active = true
     }
+    func outputs() -> [AudioOutput] { driver.outputs() }
+    func restoreDefaultMode() { driver.restoreDefaultMode() }
+    func describe() -> String { driver.describe() }
     /// A Talk released before the queue reached its start never activated, so there is nothing to deactivate.
     func deactivate() {
         guard active else { return }
@@ -98,6 +145,13 @@ private final class RecordingClaim: @unchecked Sendable {
         try queue.sync { [hardware] in try hardware.activate(.recording) }
         live = true
     }
+    /// Where Live mode's active session plays now.
+    func liveOutputs() -> [AudioOutput] { queue.sync { [hardware] in hardware.outputs() } }
+    /// Where Live mode's session plays in mode `default`; call it only with voice processing off, which would put `voiceChat` back.
+    func liveOutputsInDefaultMode() -> [AudioOutput] {
+        queue.sync { [hardware] in hardware.restoreDefaultMode(); return hardware.outputs() }
+    }
+    func describeLive() -> String { queue.sync { [hardware] in hardware.describe() } }
     public func releaseLive() {
         guard live else { return }
         live = false
