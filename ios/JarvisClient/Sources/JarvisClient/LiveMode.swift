@@ -422,7 +422,8 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     }
 
     func routeChanged(newDevice: Bool) {
-        guard capturing, let engine else { return }
+        // Capture stopped mid-reply can resume on this engine, so the route still counts while the reply plays.
+        guard let engine, capturing || engine.speech.playing else { return }
         let outputs = session.liveOutputs()
         log("route changed\(newDevice ? ", new device" : "")")
         guard LiveEchoCancellation.needsRebuild(voiceProcessing: engine.voiceProcessing, outputs: outputs, newDevice: newDevice) else { return }

@@ -386,6 +386,21 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
     #expect(!log.entries.contains(.engineStarted(voiceProcessing: false)))
 }
 
+@MainActor @Test func airPodsConnectedWhileCaptureIsStoppedMidReplyRebuildWhenItResumesAndTheReplyStops() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
+    try capture.start { _ in }
+    let reply = try #require(capture.speechOutput)
+    try reply.play(Data([1, 0])) {}
+    capture.stop()
+    driver.connected = .external
+    capture.routeChanged(newDevice: true)
+    try capture.start { _ in }
+    #expect(log.entries.last == .engineStarted(voiceProcessing: true))
+    reply.stop()
+    #expect(log.entries.suffix(4) == [.speechStopped, .engineStopped, .defaultMode, .engineStarted(voiceProcessing: false)])
+    #expect(!log.entries.contains(.deactivate))
+}
+
 @MainActor @Test func aConfigurationChangeRestartsTheSameEngine() throws {
     let log = SessionLog(), driver = LoggingDriver(log: log)
     var engines: [LoggingEngine] = []
