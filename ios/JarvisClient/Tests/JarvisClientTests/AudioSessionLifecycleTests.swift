@@ -506,7 +506,7 @@ func aSwitchReadsTheRouteAgainSoAirPodsStayOffVoiceProcessing(connected: AudioOu
     #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true)])
 }
 
-@MainActor @Test func whenIOSRefusesBothSetupsLiveModeFailsVisiblyInsteadOfGoingDeaf() throws {
+@MainActor @Test func whenIOSRefusesBothSetupsLiveModeFailsVisiblyInsteadOfGoingDeaf() async throws {
     let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
     let capture = liveCapture(log, driver, on: audio)
     var failures = 0
@@ -515,8 +515,22 @@ func aSwitchReadsTheRouteAgainSoAirPodsStayOffVoiceProcessing(connected: AudioOu
     driver.refused = [.recording, .awaitingWakeWord]
     capture.duck(true)
     audio.drain()
-    #expect(failures == 1 && capture.speechOutput == nil)
+    #expect(capture.speechOutput == nil)
     #expect(log.entries.suffix(2) == [.engineStopped, .deactivate])
+    try await eventuallySession { failures == 1 }
+}
+
+@MainActor @Test func aSwitchFailingAsSpeechStartsLetsThePlayCallReturnBeforeLiveModeTurnsOff() async throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
+    let standard = LoggingSpeech(log: log), route = LiveSpeechRoute(standard: standard, capture: capture)
+    var failures = 0
+    capture.onFailure = { failures += 1 }
+    try capture.start { _ in }
+    driver.refused = [.recording, .awaitingWakeWord]
+    try route.play(Data([1, 0])) {}
+    // The failure runs `SpeechPlayer.stop` in the app, which must not land in the middle of `SpeechPlayer.append`.
+    #expect(failures == 0 && standard.finished.count == 1)
+    try await eventuallySession { failures == 1 }
 }
 
 @MainActor @Test func speechOnTheLiveEngineDucksMusicWhileTheHubIsIdleAndReturnsAfterIt() throws {

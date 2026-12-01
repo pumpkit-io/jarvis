@@ -1,5 +1,7 @@
 # The iPhone ducks music only by activating its audio session
 
+> ADR 0037 supersedes Live mode's single activation: Live mode deactivates and reactivates its session to start and end the duck around each exchange.
+
 ADR 0032 settled that music is ducked under Jarvis, never paused. On a real iPhone 15 Pro (iOS 26.7.3), a Talk's press made music stop for a fraction of a second before it came back ducked, and its release did the same before music returned to full volume. The orb on the home screen also froze for a moment on a press.
 
 ## Duck by activating, resume by deactivating

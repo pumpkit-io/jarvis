@@ -419,7 +419,7 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     private var refusedDuck: Bool?
     private var wantsDuck: Bool { ducked || speaking }
     private var switchWanted: Bool { wantsDuck != sessionDucked && wantsDuck != refusedDuck }
-    private var frames: (@Sendable (Data) -> Void)?
+    private var uplink: LiveUplink?
     private var routeObserver: AnyCancellable?
     private var generation = UUID()
     public var onFailure: (@MainActor () -> Void)?
@@ -433,29 +433,30 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
 
     public func start(frames: @escaping @Sendable (Data) -> Void) throws {
         guard !capturing else { throw HubProtocolError.invalidFrame }
-        let handler = try Self.makeTapHandler(frames: frames)
+        let uplink = LiveUplink(deliver: frames)
+        let handler = try Self.makeTapHandler(uplink: uplink)
         if let engine {
             // The last capture's engine is still playing a reply, so capture resumes on it.
             try engine.capture(handler)
-            self.frames = frames; capturing = true
+            self.uplink = uplink; capturing = true
             return
         }
         try session.activateLive(ducked: wantsDuck)
         sessionDucked = wantsDuck
-        do { try build(frames: frames, tap: handler) } catch { shutDown(); throw error }
+        do { try build(uplink: uplink, tap: handler) } catch { shutDown(); throw error }
         #if os(iOS)
         routeObserver = Self.observeRouteChanges { [weak self] newDevice in self?.routeChanged(newDevice: newDevice) }
         #endif
     }
 
     /// Reads the route in mode `default`, where voice processing cannot hide AirPods, and starts an engine that suits it.
-    private func build(frames: @escaping @Sendable (Data) -> Void, tap: @escaping AVAudioNodeTapBlock) throws {
+    private func build(uplink: LiveUplink, tap: @escaping AVAudioNodeTapBlock) throws {
         let voiceProcessing = LiveEchoCancellation.wanted(outputs: session.liveOutputsInDefaultMode())
         let engine = try makeEngine(voiceProcessing), owner = UUID()
         self.engine = engine; generation = owner
         engine.observeConfigurationChanges { [weak self] in self?.configurationChanged(owner: owner) }
         try engine.capture(tap)
-        self.frames = frames; capturing = true
+        self.uplink = uplink; capturing = true
         log("Live engine started")
     }
 
@@ -494,10 +495,11 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     }
 
     private func restart() {
-        guard capturing, let frames, let engine else { return }
+        guard capturing, let uplink, let engine else { return }
         rebuildPending = false
         let stopped = ContinuousClock.now
         engine.stop(); self.engine = nil
+        uplink.restarted()
         do {
             if switchWanted {
                 let wanted = wantsDuck
@@ -505,9 +507,13 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
                 refusedDuck = sessionDucked == wanted ? nil : wanted
                 if refusedDuck != nil { log("iOS refused the switch; the session kept its duck") }
             }
-            try build(frames: frames, tap: Self.makeTapHandler(frames: frames, silenceSince: stopped))
+            try build(uplink: uplink, tap: Self.makeTapHandler(uplink: uplink))
             log("microphone off for \(stopped.duration(to: .now).formatted(.units(allowed: [.milliseconds])))")
-        } catch { shutDown(); onFailure?() }
+        } catch {
+            shutDown()
+            // A restart can run inside a chime or reply starting or stopping, so turning Live mode off waits for that call to return.
+            Task { @MainActor [weak self] in self?.onFailure?() }
+        }
     }
 
     private func whenSpeechStops(_ engine: any LiveAudioEngine) {
@@ -540,10 +546,11 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     #endif
 
     private func configurationChanged(owner: UUID) {
-        guard generation == owner, capturing, let engine, !engine.isRunning, let frames else { return }
+        guard generation == owner, capturing, let engine, !engine.isRunning, let uplink else { return }
         // iOS stops the engine on a hardware format change; a fresh tap also resets the PCM converter's format.
+        uplink.restarted()
         do {
-            try engine.capture(Self.makeTapHandler(frames: frames))
+            try engine.capture(Self.makeTapHandler(uplink: uplink))
             log("Live engine restarted after a configuration change")
         } catch {
             shutDown(); onFailure?()
@@ -551,28 +558,30 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     }
 
     // Core Audio invokes this closure on its render thread, outside the main actor.
-    nonisolated static func makeTapHandler(frames: @escaping @Sendable (Data) -> Void,
-                                           silenceSince stopped: ContinuousClock.Instant? = nil) throws -> AVAudioNodeTapBlock {
-        let chunker = LiveFrameChunker(deliver: frames)
-        let sink = try NativePCMConverter { chunker.append($0) }
-        let gap = LiveGapSilence(since: stopped)
+    nonisolated static func makeTapHandler(uplink: LiveUplink) throws -> AVAudioNodeTapBlock {
+        let sink = try NativePCMConverter { uplink.append($0) }
         return { pcm, _ in
-            let buffered = pcm.format.sampleRate > 0 ? Double(pcm.frameLength) / pcm.format.sampleRate : 0
-            if let silence = gap.take(at: .now, buffered: buffered) { chunker.append(silence) }
+            // A zero rate would make the duration NaN, which traps; the converter drops such a buffer anyway.
+            let seconds = pcm.format.sampleRate > 0 ? Double(pcm.frameLength) / pcm.format.sampleRate : 0
+            uplink.bufferArrived(at: .now, lasting: seconds)
             sink.receive(pcm)
         }
     }
 
+    nonisolated static func makeTapHandler(frames: @escaping @Sendable (Data) -> Void) throws -> AVAudioNodeTapBlock {
+        try makeTapHandler(uplink: LiveUplink(deliver: frames))
+    }
+
     public func stop() {
         guard capturing, let engine else { return }
-        capturing = false; frames = nil
+        capturing = false; uplink = nil
         engine.removeTap()
         // A reply playing on this engine keeps it running until the reply stops, so turning Live mode off does not cut it.
         if engine.speech.playing { whenSpeechStops(engine) } else { shutDown() }
     }
 
     private func shutDown() {
-        capturing = false; frames = nil; rebuildPending = false; speaking = false; refusedDuck = nil; generation = UUID()
+        capturing = false; uplink = nil; rebuildPending = false; speaking = false; refusedDuck = nil; generation = UUID()
         routeObserver?.cancel(); routeObserver = nil
         engine?.stop(); engine = nil
         session.releaseLive()
@@ -584,27 +593,38 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     }
 }
 
-/// The silence that stands in for audio the microphone missed while a restart stopped it.
-/// The Hub stamps uplinked audio by sample count, so a gap left out would make every later frame look early to it.
-final class LiveGapSilence: @unchecked Sendable {
-    /// The Hub re-anchors its stamps after a pause longer than this (`UPLINK_GAP_S`), so a longer gap needs no filling.
+/// One capture's audio on its way to the Hub, across engine restarts.
+/// The Hub stamps it by sample count, so the audio a restart misses goes as silence of the same length and later frames stay on time.
+final class LiveUplink: @unchecked Sendable {
+    /// The Hub re-anchors its stamps after a pause longer than this (`UPLINK_GAP_S`), so a longer gap gets no silence.
     static let longestFill = Duration.milliseconds(500)
-    private var stopped: ContinuousClock.Instant?
-    init(since stopped: ContinuousClock.Instant?) { self.stopped = stopped }
+    // The old engine's render thread and the new one's both reach the carry and the last buffer's end.
+    private let lock = NSLock()
+    private let chunker: LiveFrameChunker
+    private var lastEnd: ContinuousClock.Instant?
+    private var gapPending = false
+    init(deliver: @escaping @Sendable (Data) -> Void) { chunker = LiveFrameChunker(deliver: deliver) }
 
-    // Called only from the one render thread, on each buffer; only the first one gets the silence.
-    func take(at now: ContinuousClock.Instant, buffered seconds: Double) -> Data? {
-        guard let stopped else { return nil }
-        self.stopped = nil
-        let firstSample = now.advanced(by: .seconds(-seconds))
-        return Self.silence(for: stopped.duration(to: firstSample))
+    /// Called once the old engine has stopped; the next buffer's start closes the gap.
+    func restarted() { lock.withLock { gapPending = true } }
+
+    /// Called with each microphone buffer as it arrives, before its converted audio.
+    func bufferArrived(at end: ContinuousClock.Instant, lasting seconds: Double) {
+        lock.withLock {
+            if gapPending, let lastEnd, let silence = Self.silence(for: lastEnd.duration(to: end.advanced(by: .seconds(-seconds)))) {
+                chunker.append(silence)
+            }
+            gapPending = false; lastEnd = end
+        }
     }
 
-    /// Whole 10 ms frames of 16 kHz PCM16 zeros, rounded down.
+    func append(_ bytes: Data) { lock.withLock { chunker.append(bytes) } }
+
+    /// 16 kHz PCM16 zeros lasting `gap`, to the sample.
     static func silence(for gap: Duration) -> Data? {
         guard gap > .zero, gap <= longestFill else { return nil }
-        let frames = Int(gap / .milliseconds(10))
-        return frames > 0 ? Data(count: frames * LiveFrameChunker.frameBytes) : nil
+        let samples = Int(gap / .seconds(1) * 16_000)
+        return samples > 0 ? Data(count: samples * 2) : nil
     }
 }
 
@@ -616,7 +636,7 @@ final class LiveFrameChunker: @unchecked Sendable {
     private let deliver: @Sendable (Data) -> Void
     init(deliver: @escaping @Sendable (Data) -> Void) { self.deliver = deliver }
 
-    // Called only from the one render thread, so the carry needs no lock.
+    // `LiveUplink` serializes appends, so the carry needs no lock of its own.
     func append(_ bytes: Data) {
         pending.append(bytes)
         while pending.count >= Self.frameBytes {

@@ -1038,35 +1038,29 @@ func liveModeRearmsWithAFreshCommandOnReconnectAndNeverSendsOldFrames(background
     #expect(chunks.first?.prefix(4) == Data([0, 64, 0, 64]))
 }
 
-@Test func theMicrophoneGapOfARestartIsFilledWithWholeFramesOfSilence() {
-    #expect(LiveGapSilence.silence(for: .milliseconds(200))?.count == 20 * LiveFrameChunker.frameBytes)
-    #expect(LiveGapSilence.silence(for: .milliseconds(205))?.count == 20 * LiveFrameChunker.frameBytes)
-    #expect(LiveGapSilence.silence(for: .milliseconds(5)) == nil)
-    #expect(LiveGapSilence.silence(for: .zero) == nil)
+@Test func theMicrophoneGapOfARestartBecomesSilenceToTheSample() {
+    #expect(LiveUplink.silence(for: .milliseconds(200))?.count == 6_400)
+    #expect(LiveUplink.silence(for: .microseconds(62_500))?.count == 2_000)
+    #expect(LiveUplink.silence(for: .milliseconds(500))?.count == 16_000)
+    #expect(LiveUplink.silence(for: .zero) == nil)
     // The Hub re-anchors after a longer pause, so silence there would only push its stamps late.
-    #expect(LiveGapSilence.silence(for: .milliseconds(600)) == nil)
+    #expect(LiveUplink.silence(for: .milliseconds(600)) == nil)
 }
 
-@Test func aRestartedTapSendsTheGapAsSilenceBeforeItsFirstAudio() async throws {
-    let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false))
-    let chunks = LiveChunks()
-    let handler = try NativeLiveCaptureSource.makeTapHandler(frames: { chunks.add($0) },
-                                                              silenceSince: ContinuousClock.now.advanced(by: .milliseconds(-250)))
-    for _ in 0..<2 {
-        let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_600))
-        pcm.frameLength = 1_600
-        for index in 0..<1_600 { pcm.floatChannelData![0][index] = 0.5 }
-        let call = LiveTapCall(handler: handler, pcm: pcm)
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global().async { call.run(); continuation.resume() }
-        }
-    }
-    let bytes = chunks.all
-    // The tone's samples are 0x4000, whose low byte is zero too, so whole samples are counted.
-    let silent = bytes.prefix { $0 == 0 }.count / 2 * 2
-    // The first buffer's 100 ms were recorded before it arrived, so about 150 ms of the 250 ms went unrecorded.
-    #expect(silent % LiveFrameChunker.frameBytes == 0 && (15...30).contains(silent / LiveFrameChunker.frameBytes))
-    #expect(bytes.count == silent + 2 * 3_200)
+@Test func anUplinkKeepsItsCarryAcrossARestartAndFillsOnlyTheRestartsGap() {
+    let chunks = LiveChunks(), uplink = LiveUplink { chunks.add($0) }
+    let start = ContinuousClock.now
+    uplink.bufferArrived(at: start, lasting: 0.01)
+    uplink.append(Data(repeating: 7, count: 100))
+    uplink.restarted()
+    // The new engine's first buffer began 250 ms after the old engine's last one ended.
+    uplink.bufferArrived(at: start.advanced(by: .milliseconds(260)), lasting: 0.01)
+    uplink.append(Data(repeating: 7, count: 320))
+    // A late buffer without a restart is jitter, not missing audio.
+    uplink.bufferArrived(at: start.advanced(by: .milliseconds(400)), lasting: 0.01)
+    uplink.append(Data(repeating: 7, count: 220))
+    #expect(chunks.all == Data(repeating: 7, count: 100) + Data(count: 8_000) + Data(repeating: 7, count: 540))
+    #expect(chunks.sizes.allSatisfy { $0 % LiveFrameChunker.frameBytes == 0 && $0 <= LiveFrameChunker.maximumBytes })
 }
 
 private final class LiveChunks: @unchecked Sendable {
