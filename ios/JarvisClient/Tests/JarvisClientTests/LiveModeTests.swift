@@ -1049,17 +1049,20 @@ func liveModeRearmsWithAFreshCommandOnReconnectAndNeverSendsOldFrames(background
 
 @Test func anUplinkKeepsItsCarryAcrossARestartAndFillsOnlyTheRestartsGap() {
     let chunks = LiveChunks(), uplink = LiveUplink { chunks.add($0) }
-    let start = ContinuousClock.now
-    uplink.bufferArrived(at: start, lasting: 0.01)
+    let start = ContinuousClock.now, old = uplink.engine
+    uplink.bufferArrived(at: start, lasting: 0.01, engine: old)
     uplink.append(Data(repeating: 7, count: 100))
     uplink.restarted()
-    // The new engine's first buffer began 250 ms after the old engine's last one ended.
-    uplink.bufferArrived(at: start.advanced(by: .milliseconds(260)), lasting: 0.01)
+    // The old engine's last buffer, delivered after the restart, ends 10 ms later and leaves the gap open.
+    uplink.bufferArrived(at: start.advanced(by: .milliseconds(10)), lasting: 0.01, engine: old)
+    uplink.append(Data(repeating: 7, count: 320))
+    // The new engine's first buffer began 250 ms after that.
+    uplink.bufferArrived(at: start.advanced(by: .milliseconds(270)), lasting: 0.01, engine: uplink.engine)
     uplink.append(Data(repeating: 7, count: 320))
     // A late buffer without a restart is jitter, not missing audio.
-    uplink.bufferArrived(at: start.advanced(by: .milliseconds(400)), lasting: 0.01)
+    uplink.bufferArrived(at: start.advanced(by: .milliseconds(400)), lasting: 0.01, engine: uplink.engine)
     uplink.append(Data(repeating: 7, count: 220))
-    #expect(chunks.all == Data(repeating: 7, count: 100) + Data(count: 8_000) + Data(repeating: 7, count: 540))
+    #expect(chunks.all == Data(repeating: 7, count: 420) + Data(count: 8_000) + Data(repeating: 7, count: 540))
     #expect(chunks.sizes.allSatisfy { $0 % LiveFrameChunker.frameBytes == 0 && $0 <= LiveFrameChunker.maximumBytes })
 }
 

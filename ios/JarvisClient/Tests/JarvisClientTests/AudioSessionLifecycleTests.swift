@@ -576,3 +576,17 @@ func aSwitchReadsTheRouteAgainSoAirPodsStayOffVoiceProcessing(connected: AudioOu
     capture.duck(false); capture.duck(true)
     #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true)])
 }
+
+@MainActor @Test func aFailedSwitchCannotTurnOffACaptureThatStartedAgainBeforeItsReportRan() async throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
+    var failures = 0
+    capture.onFailure = { failures += 1 }
+    try capture.start { _ in }
+    driver.refused = [.recording, .awaitingWakeWord]
+    capture.duck(true)
+    // An audio-session interruption ending runs a fresh start before the deferred report.
+    driver.refused = []
+    try capture.start { _ in }
+    for _ in 0..<20 { await Task.yield() }
+    #expect(failures == 0 && capture.speechOutput != nil)
+}

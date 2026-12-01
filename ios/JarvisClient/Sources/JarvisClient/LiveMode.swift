@@ -512,7 +512,11 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
         } catch {
             shutDown()
             // A restart can run inside a chime or reply starting or stopping, so turning Live mode off waits for that call to return.
-            Task { @MainActor [weak self] in self?.onFailure?() }
+            let failed = generation
+            Task { @MainActor [weak self] in
+                guard let self, self.generation == failed else { return }
+                self.onFailure?()
+            }
         }
     }
 
@@ -559,11 +563,11 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
 
     // Core Audio invokes this closure on its render thread, outside the main actor.
     nonisolated static func makeTapHandler(uplink: LiveUplink) throws -> AVAudioNodeTapBlock {
-        let sink = try NativePCMConverter { uplink.append($0) }
+        let sink = try NativePCMConverter { uplink.append($0) }, engine = uplink.engine
         return { pcm, _ in
             // A zero rate would make the duration NaN, which traps; the converter drops such a buffer anyway.
             let seconds = pcm.format.sampleRate > 0 ? Double(pcm.frameLength) / pcm.format.sampleRate : 0
-            uplink.bufferArrived(at: .now, lasting: seconds)
+            uplink.bufferArrived(at: .now, lasting: seconds, engine: engine)
             sink.receive(pcm)
         }
     }
@@ -603,18 +607,26 @@ final class LiveUplink: @unchecked Sendable {
     private let chunker: LiveFrameChunker
     private var lastEnd: ContinuousClock.Instant?
     private var gapPending = false
+    private var restarts = 0
     init(deliver: @escaping @Sendable (Data) -> Void) { chunker = LiveFrameChunker(deliver: deliver) }
 
-    /// Called once the old engine has stopped; the next buffer's start closes the gap.
-    func restarted() { lock.withLock { gapPending = true } }
+    /// Counts restarts; a tap made now passes it with each buffer.
+    var engine: Int { lock.withLock { restarts } }
+
+    /// Called once the old engine has stopped; the new engine's first buffer closes the gap.
+    func restarted() { lock.withLock { restarts += 1; gapPending = true } }
 
     /// Called with each microphone buffer as it arrives, before its converted audio.
-    func bufferArrived(at end: ContinuousClock.Instant, lasting seconds: Double) {
+    /// A buffer the old engine delivers late belongs before the gap, so it cannot close it.
+    func bufferArrived(at end: ContinuousClock.Instant, lasting seconds: Double, engine: Int) {
         lock.withLock {
-            if gapPending, let lastEnd, let silence = Self.silence(for: lastEnd.duration(to: end.advanced(by: .seconds(-seconds)))) {
-                chunker.append(silence)
+            if engine == restarts, gapPending {
+                gapPending = false
+                if let lastEnd, let silence = Self.silence(for: lastEnd.duration(to: end.advanced(by: .seconds(-seconds)))) {
+                    chunker.append(silence)
+                }
             }
-            gapPending = false; lastEnd = end
+            lastEnd = max(lastEnd ?? end, end)
         }
     }
 
