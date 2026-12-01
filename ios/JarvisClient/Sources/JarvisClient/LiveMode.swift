@@ -12,6 +12,8 @@ import Observation
     var onFailure: (@MainActor () -> Void)? { get set }
     /// Plays through the capture's engine, so voice processing, when on, cancels it as echo; nil while capture is stopped.
     var speechOutput: (any SpeechOutput)? { get }
+    /// Called before `speechOutput` is read for a new chime, reply or closing sound, which ducks music until it stops.
+    func speechStarting()
 }
 
 /// Starts each reply on the Live mode capture's output while capture runs, and on `standard` otherwise.
@@ -25,6 +27,7 @@ import Observation
     public var level: Double { current?.level ?? 0 }
     // A reply keeps the output it started on until stopped: moving it mid-reply would overlap two engines.
     public func play(_ pcm: Data, finished: @escaping @MainActor @Sendable () -> Void) throws {
+        if current == nil { capture.speechStarting() }
         let output = current ?? capture.speechOutput ?? standard
         current = output
         try output.play(pcm, finished: finished)
@@ -147,7 +150,7 @@ private struct LiveFrame: Sendable {
         guard !next.ducksMusic, closingSoundFollows else { capture.duck(next.ducksMusic); return }
         unducking = Task { [weak self, closingSleep] in
             do { try await closingSleep(Self.closingSoundWait) } catch { return }
-            guard let self, !Task.isCancelled, self.voiceState == .idle else { return }
+            guard let self, !Task.isCancelled else { return }
             self.unducking = nil
             self.capture.duck(false)
         }
@@ -410,6 +413,12 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     /// The duck Live mode asks for, and the one the active session was activated with.
     private var ducked = false
     private var sessionDucked = false
+    /// Speech on the engine ducks music in any voice state: a reply to a Talk plays while the Hub stays idle.
+    private var speaking = false
+    /// The duck iOS last refused, not asked for again until the wanted duck changes, so one exchange is not restarted at every state.
+    private var refusedDuck: Bool?
+    private var wantsDuck: Bool { ducked || speaking }
+    private var switchWanted: Bool { wantsDuck != sessionDucked && wantsDuck != refusedDuck }
     private var frames: (@Sendable (Data) -> Void)?
     private var routeObserver: AnyCancellable?
     private var generation = UUID()
@@ -431,8 +440,8 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
             self.frames = frames; capturing = true
             return
         }
-        try session.activateLive(ducked: ducked)
-        sessionDucked = ducked
+        try session.activateLive(ducked: wantsDuck)
+        sessionDucked = wantsDuck
         do { try build(frames: frames, tap: handler) } catch { shutDown(); throw error }
         #if os(iOS)
         routeObserver = Self.observeRouteChanges { [weak self] newDevice in self?.routeChanged(newDevice: newDevice) }
@@ -462,12 +471,25 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
 
     public func duck(_ ducked: Bool) {
         self.ducked = ducked
+        wantedDuckChanged()
+    }
+
+    /// Switches before the first clip is scheduled, so the new speech plays on the ducked engine and nothing is cut.
+    public func speechStarting() {
+        guard capturing, engine != nil else { return }
+        speaking = true
+        wantedDuckChanged()
+        if let engine { whenSpeechStops(engine) }
+    }
+
+    private func wantedDuckChanged() {
+        if wantsDuck == sessionDucked { refusedDuck = nil }
         restartWhenQuiet()
     }
 
     /// A chime, reply or closing sound keeps the engine it started on, so a rebuild or a switch waits for it rather than cutting it off.
     private func restartWhenQuiet() {
-        guard let engine, rebuildPending || ducked != sessionDucked else { return }
+        guard let engine, rebuildPending || switchWanted else { return }
         if engine.speech.playing { whenSpeechStops(engine); log("restart waits for speech") } else { restart() }
     }
 
@@ -477,11 +499,14 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
         let stopped = ContinuousClock.now
         engine.stop(); self.engine = nil
         do {
-            if ducked != sessionDucked {
-                sessionDucked = try session.switchLive(ducked: ducked)
-                if sessionDucked != ducked { log("iOS refused the switch; the session kept its duck") }
+            if switchWanted {
+                let wanted = wantsDuck
+                sessionDucked = try session.switchLive(ducked: wanted)
+                refusedDuck = sessionDucked == wanted ? nil : wanted
+                if refusedDuck != nil { log("iOS refused the switch; the session kept its duck") }
             }
             try build(frames: frames, tap: Self.makeTapHandler(frames: frames, silenceSince: stopped))
+            log("microphone off for \(stopped.duration(to: .now).formatted(.units(allowed: [.milliseconds])))")
         } catch { shutDown(); onFailure?() }
     }
 
@@ -489,7 +514,8 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
         let owner = generation
         engine.speech.whenStopped = { [weak self] in
             guard let self, self.generation == owner else { return }
-            if !self.capturing { self.shutDown() } else { self.restartWhenQuiet() }
+            self.speaking = false
+            if !self.capturing { self.shutDown() } else { self.wantedDuckChanged() }
         }
     }
 
@@ -546,7 +572,7 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     }
 
     private func shutDown() {
-        capturing = false; frames = nil; rebuildPending = false; generation = UUID()
+        capturing = false; frames = nil; rebuildPending = false; speaking = false; refusedDuck = nil; generation = UUID()
         routeObserver?.cancel(); routeObserver = nil
         engine?.stop(); engine = nil
         session.releaseLive()

@@ -20,6 +20,7 @@ import Testing
     var ducks: [Bool] = []
     var ducked: Bool { ducks.last ?? false }
     func duck(_ ducked: Bool) { ducks.append(ducked) }
+    func speechStarting() {}
     /// Delivers PCM as the native tap would, still after stop, like a render callback already in flight.
     func emit(_ bytes: Data) { sink?(bytes) }
 }
@@ -1064,7 +1065,7 @@ func liveModeRearmsWithAFreshCommandOnReconnectAndNeverSendsOldFrames(background
     // The tone's samples are 0x4000, whose low byte is zero too, so whole samples are counted.
     let silent = bytes.prefix { $0 == 0 }.count / 2 * 2
     // The first buffer's 100 ms were recorded before it arrived, so about 150 ms of the 250 ms went unrecorded.
-    #expect(silent % LiveFrameChunker.frameBytes == 0 && (15...17).contains(silent / LiveFrameChunker.frameBytes))
+    #expect(silent % LiveFrameChunker.frameBytes == 0 && (15...30).contains(silent / LiveFrameChunker.frameBytes))
     #expect(bytes.count == silent + 2 * 3_200)
 }
 

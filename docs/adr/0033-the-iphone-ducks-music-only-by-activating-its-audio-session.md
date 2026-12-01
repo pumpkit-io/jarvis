@@ -39,7 +39,7 @@ The only arrangement with no change at a press or a release is a microphone alre
 
 - Music keeps playing and returns to its own level by itself after a Talk, a reply and Live mode.
 - The orb and the Talk controls no longer wait for the audio hardware on a press, a release or a cancel.
-- A press, a cancel and a release make a short music gap on the device. A Talk during Live mode does not. The device checks are in `ios/README.md`.
+- A press, a cancel and a release make a short music gap on the device. A Talk during Live mode pauses Live mode's capture, which releases its session, so it gaps too. The device checks are in `ios/README.md`.
 - A Talk's clock starts at the press, slightly before the microphone records. Audio from that moment was never captured before either, since the main thread was blocked until the engine ran.
 - Apple asks for `duckOthers` to be used for a few seconds at a time. Live mode kept music ducked for as long as it was on, as ADR 0032 decided, until ADR 0037 limited the duck to an exchange.
 - Starting Live mode while a reply plays changes the active `playback` session to `playAndRecord`. Turning Live mode on mid-reply is rare.
