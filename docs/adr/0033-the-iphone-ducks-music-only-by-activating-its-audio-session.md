@@ -1,7 +1,5 @@
 # The iPhone ducks music only by activating its audio session
 
-> ADR 0037 supersedes Live mode's single activation: Live mode deactivates and reactivates its session to start and end the duck around each exchange.
-
 ADR 0032 settled that music is ducked under Jarvis, never paused. On a real iPhone 15 Pro (iOS 26.7.3), a Talk's press made music stop for a fraction of a second before it came back ducked, and its release did the same before music returned to full volume. The orb on the home screen also froze for a moment on a press.
 
 ## Duck by activating, resume by deactivating
@@ -24,7 +22,7 @@ Nothing is prepared before the press. An `AVAudioEngine` whose input node is rea
 
 A Talk's press, release and cancel still stop music for a fraction of a second before the duck or the return. This is accepted. It is the microphone joining the shared audio hardware, and it follows from three device rounds rather than a measurement: a reply's `playback` activation, which needs no microphone, never gaps, while every design that turned the microphone on and off at the press and the release did. No documented API adds a microphone to running hardware without that reconfiguration, and iOS ties ducking to activation, so no design that activates per Talk can both duck and leave music untouched. The Talk's session already matches what Apple's SDK headers document for recording while another app plays: mode `default`, no voice processing, `allowBluetoothA2DP` without HFP so AirPods stay on A2DP, `defaultToSpeaker`, the microphone stopped before deactivating, and the hardware format pinned.
 
-The only arrangement with no change at a press or a release is a microphone already open before the press. ADR 0037 replaces Live mode's single activation with a switch at each Wake word and at the end of each exchange. Holding a microphone open for every Talk was rejected: it shows the orange microphone indicator for as long as the app is open, uses more battery, and only moves the gap to opening and leaving the app.
+The only arrangement with no change at a press or a release is a microphone already open before the press. Live mode is that arrangement today, and a Talk during Live mode makes no session call: since ADR 0037, pausing Live mode's capture for the Talk keeps its session active. Holding a microphone open for every Talk was rejected: it shows the orange microphone indicator for as long as the app is open, uses more battery, and only moves the gap to opening and leaving the app.
 
 ## Considered Options
 
@@ -41,8 +39,8 @@ The only arrangement with no change at a press or a release is a microphone alre
 
 - Music keeps playing and returns to its own level by itself after a Talk, a reply and Live mode.
 - The orb and the Talk controls no longer wait for the audio hardware on a press, a release or a cancel.
-- A press, a cancel and a release make a short music gap on the device. A Talk during Live mode pauses Live mode's capture, which releases its session, so it gaps too. The device checks are in `ios/README.md`.
+- A press, a cancel and a release make a short music gap on the device. A Talk during Live mode does not. The device checks are in `ios/README.md`.
 - A Talk's clock starts at the press, slightly before the microphone records. Audio from that moment was never captured before either, since the main thread was blocked until the engine ran.
-- Apple asks for `duckOthers` to be used for a few seconds at a time. Live mode kept music ducked for as long as it was on, as ADR 0032 decided, until ADR 0037 limited the duck to an exchange.
+- Apple asks for `duckOthers` to be used for a few seconds at a time. Live mode keeps music ducked for as long as it is on, as ADR 0032 decided.
 - Starting Live mode while a reply plays changes the active `playback` session to `playAndRecord`. Turning Live mode on mid-reply is rare.
 - Package tests check the sequence of session calls through a fake driver: one activation per use, deactivation only after the audio object stops, no activation of an already active session, no Talk call on the main thread, a press and a release returning while the hardware is still busy, and a quick tap that never turns the microphone on.

@@ -11,16 +11,18 @@ import Testing
     let speech = FakeSpeechOutput()
     var speechOutput: (any SpeechOutput)? { active ? speech : nil }
     private var sink: (@Sendable (Data) -> Void)?
+    /// Whether the ducking session is held: from a start until `stop`, through `pause`.
+    var sessionHeld = false
+    var sessionReleases = 0
     func start(frames: @escaping @Sendable (Data) -> Void) throws {
         if fails { throw HubProtocolError.invalidFrame }
-        starts += 1; active = true; sink = frames
+        starts += 1; active = true; sink = frames; sessionHeld = true
     }
-    func stop() { active = false }
-    /// Every duck Live mode asked for, in order.
-    var ducks: [Bool] = []
-    var ducked: Bool { ducks.last ?? false }
-    func duck(_ ducked: Bool) { ducks.append(ducked) }
-    func speechStarting() {}
+    func stop() {
+        active = false
+        if sessionHeld { sessionHeld = false; sessionReleases += 1 }
+    }
+    func pause() { active = false }
     /// Delivers PCM as the native tap would, still after stop, like a render callback already in flight.
     func emit(_ bytes: Data) { sink?(bytes) }
 }
@@ -28,7 +30,6 @@ import Testing
 @MainActor private final class LiveRig {
     let socket = FakeSocket(), capture = FakeLiveCapture(), sleeper = FakeSleeper(), orbFrames = FakeSleeper()
     let inactivity = FakeSleeper()
-    let closing = FakeSleeper()
     let clock = LiveInactivityClock()
     /// Plays whatever the Live mode capture doesn't, as `NativeSpeechOutput` does in the app.
     let standard = FakeSpeechOutput()
@@ -42,7 +43,7 @@ import Testing
     init() throws {
         let store = MemoryPairingStore(); store.record = try testPairingCredentials()
         let socket = socket, capture = capture, sleeper = sleeper, orbFrames = orbFrames
-        let transport = FakeTransport(first: socket), retry = retry, inactivity = inactivity, clock = clock, closing = closing
+        let transport = FakeTransport(first: socket), retry = retry, inactivity = inactivity, clock = clock
         self.transport = transport
         var rig: LiveRig?
         let live = LiveModeController(capture: capture, permission: {
@@ -50,7 +51,7 @@ import Testing
         }, sleep: { try await sleeper.sleep($0) }, now: { clock.now }, inactivitySleep: { duration in
             let parts = duration.components
             try await inactivity.sleep(Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
-        }, closingSleep: { try await closing.sleep($0) })
+        })
         let player = SpeechPlayer(session: SpeechSession(), output: LiveSpeechRoute(standard: standard, capture: capture))
         session = AppSession(store: store, makeClient: { _ in
             HubClient(transport: HubTransport(connect: { await transport.connect($0) }), sleep: { try await retry.sleep($0) })
@@ -115,69 +116,17 @@ private let tenMilliseconds = Data(repeating: 7, count: 320)
     func advance(_ seconds: Int) { now = now.advanced(by: .seconds(seconds)) }
 }
 
-@Test func musicDucksInEveryVoiceStateButIdle() {
-    typealias State = LiveModeController.VoiceState
-    #expect(!State.idle.ducksMusic)
-    for state in [State.listening, .thinking, .speaking, .followUp, .announce] { #expect(state.ducksMusic) }
-    #expect(State(rawValue: "announce") == .announce && State(rawValue: "follow_up") == .followUp)
-    #expect(AudioSessionSetup.live(ducked: true) == .recording)
-    #expect(AudioSessionSetup.live(ducked: false) == .awaitingWakeWord)
-}
-
-@MainActor @Test func musicDucksAtTheWakeWordAndReturnsOnlyAfterTheClosingSoundCouldStart() async throws {
+@MainActor @Test func voiceStatesNeverRestartCaptureOrReleaseTheDuckingSession() async throws {
     let rig = try LiveRig()
     try await rig.connect()
     try await rig.turnOn()
-    #expect(!rig.capture.ducked)
-    // The Hub publishes listening the moment it hears the Wake word, ahead of the chime.
-    try await rig.voiceState(2, "listening")
-    #expect(rig.capture.ducks == [true])
-    for (seq, state) in [(3, "thinking"), (4, "speaking"), (5, "follow_up"), (6, "announce"), (7, "listening")] {
+    for (seq, state) in [(2, "listening"), (3, "thinking"), (4, "speaking"), (5, "follow_up"), (6, "announce"), (7, "idle"),
+                         (8, "listening"), (9, "idle")] {
         try await rig.voiceState(seq, state)
     }
-    #expect(rig.capture.ducks.allSatisfy { $0 })
-    try await rig.voiceState(8, "idle")
-    #expect(rig.capture.ducked)
-    try await eventuallySession { await rig.closing.pending == 1 }
-    #expect(await rig.closing.waits == [LiveModeController.closingSoundWait])
-    await rig.closing.advance()
-    try await eventuallySession { !rig.capture.ducked }
-    #expect(rig.session.liveMode.isOn && rig.capture.active)
-    await rig.session.unpair()
-}
-
-@MainActor @Test func aWakeWordDuringTheClosingWaitKeepsMusicDucked() async throws {
-    let rig = try LiveRig()
-    try await rig.connect()
-    try await rig.turnOn()
-    try await rig.voiceState(2, "listening")
-    try await rig.voiceState(3, "idle")
-    try await eventuallySession { await rig.closing.pending == 1 }
-    try await rig.voiceState(4, "listening")
-    try await eventuallySession { await rig.closing.pending == 0 }
-    await rig.closing.advance()
-    #expect(rig.capture.ducks == [true, true])
-    await rig.session.unpair()
-}
-
-@MainActor @Test(arguments: ["interruption", "outage", "off"])
-func musicReturnsToFullVolumeAtOnceWhenTheExchangeIsCutShort(cause: String) async throws {
-    let rig = try LiveRig()
-    try await rig.connect()
-    try await rig.turnOn()
-    try await rig.voiceState(2, "listening")
-    switch cause {
-    case "interruption": rig.session.audioInterrupted(true)
-    case "outage": await rig.socket.close()
-    default: await rig.session.liveMode.toggle()
-    }
-    try await eventuallySession { !rig.capture.ducked }
-    #expect(rig.session.liveMode.voiceState == .idle && rig.session.liveMode.isOn == (cause != "off"))
-    #expect(await rig.closing.pending == 0)
-    if cause == "interruption" {
-        rig.session.audioInterrupted(false)
-        #expect(rig.capture.active && !rig.capture.ducked)
-    }
+    #expect(rig.capture.active && rig.capture.starts == 1 && rig.capture.sessionReleases == 0)
+    await rig.session.liveMode.toggle()
+    #expect(!rig.capture.active && rig.capture.sessionReleases == 1)
     await rig.session.unpair()
 }
 
@@ -521,8 +470,11 @@ func aTalkPausesLiveFramesFromItsPressUntilItIsSentOrDiscarded(ending: String) a
     try await Task.sleep(for: .milliseconds(20))
     #expect(await rig.socket.binarySent.count == 1)
 
+    // Music stays ducked through the Talk: Live mode keeps its session.
+    #expect(rig.capture.sessionHeld && rig.capture.sessionReleases == 0)
+
     if ending == "send" { await rig.session.talk.send() } else { await rig.session.talk.discard() }
-    #expect(rig.capture.active && rig.capture.starts == 2)
+    #expect(rig.capture.active && rig.capture.starts == 2 && rig.capture.sessionReleases == 0)
     rig.capture.emit(Data(repeating: 9, count: 320))
     try await eventuallySession { await rig.socket.binarySent.count == 2 }
     #expect(await rig.socket.binarySent.last == Data(repeating: 9, count: 320))
@@ -535,6 +487,7 @@ func aTalkPausesLiveFramesFromItsPressUntilItIsSentOrDiscarded(ending: String) a
     try await rig.turnOn()
     await rig.session.talk.press()
     await rig.session.liveMode.toggle()
+    #expect(!rig.capture.sessionHeld && rig.capture.sessionReleases == 1)
     await rig.session.talk.send()
     #expect(!rig.session.liveMode.isOn && !rig.capture.active && rig.capture.starts == 1)
     #expect(await rig.setLiveCommands().map(\.payload) == [["on": .bool(true)], ["on": .bool(false)]])
@@ -1038,41 +991,12 @@ func liveModeRearmsWithAFreshCommandOnReconnectAndNeverSendsOldFrames(background
     #expect(chunks.first?.prefix(4) == Data([0, 64, 0, 64]))
 }
 
-@Test func theMicrophoneGapOfARestartBecomesSilenceToTheSample() {
-    #expect(LiveUplink.silence(for: .milliseconds(200))?.count == 6_400)
-    #expect(LiveUplink.silence(for: .microseconds(62_500))?.count == 2_000)
-    #expect(LiveUplink.silence(for: .milliseconds(500))?.count == 16_000)
-    #expect(LiveUplink.silence(for: .zero) == nil)
-    // The Hub re-anchors after a longer pause, so silence there would only push its stamps late.
-    #expect(LiveUplink.silence(for: .milliseconds(600)) == nil)
-}
-
-@Test func anUplinkKeepsItsCarryAcrossARestartAndFillsOnlyTheRestartsGap() {
-    let chunks = LiveChunks(), uplink = LiveUplink { chunks.add($0) }
-    let start = ContinuousClock.now, old = uplink.engine
-    uplink.bufferArrived(at: start, lasting: 0.01, engine: old)
-    uplink.append(Data(repeating: 7, count: 100))
-    uplink.restarted()
-    // The old engine's last buffer, delivered after the restart, ends 10 ms later and leaves the gap open.
-    uplink.bufferArrived(at: start.advanced(by: .milliseconds(10)), lasting: 0.01, engine: old)
-    uplink.append(Data(repeating: 7, count: 320))
-    // The new engine's first buffer began 250 ms after that.
-    uplink.bufferArrived(at: start.advanced(by: .milliseconds(270)), lasting: 0.01, engine: uplink.engine)
-    uplink.append(Data(repeating: 7, count: 320))
-    // A late buffer without a restart is jitter, not missing audio.
-    uplink.bufferArrived(at: start.advanced(by: .milliseconds(400)), lasting: 0.01, engine: uplink.engine)
-    uplink.append(Data(repeating: 7, count: 220))
-    #expect(chunks.all == Data(repeating: 7, count: 420) + Data(count: 8_000) + Data(repeating: 7, count: 540))
-    #expect(chunks.sizes.allSatisfy { $0 % LiveFrameChunker.frameBytes == 0 && $0 <= LiveFrameChunker.maximumBytes })
-}
-
 private final class LiveChunks: @unchecked Sendable {
     private let lock = NSLock()
     private var received: [Data] = []
     func add(_ data: Data) { lock.withLock { received.append(data) } }
     var sizes: [Int] { lock.withLock { received.map(\.count) } }
     var first: Data? { lock.withLock { received.first } }
-    var all: Data { lock.withLock { received.reduce(Data(), +) } }
 }
 
 // Each call hands its PCM to one background queue and is awaited before the chunks are read.

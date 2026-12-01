@@ -36,10 +36,6 @@ private final class LoggingDriver: AudioSessionDriver, @unchecked Sendable {
     var gate: DispatchSemaphore?
     /// Where iOS routes the session in mode `default`.
     var connected = AudioOutput.builtInSpeaker
-    /// Setups iOS refuses to activate, as it might in the background.
-    var refused: [AudioSessionSetup] = []
-    /// iOS refuses to deactivate while other audio of the app still runs.
-    var busy = false
     /// Set by an engine with voice processing on; its route has no A2DP output, so it always plays from the speaker.
     var voiceChat = false
     init(log: SessionLog) { self.log = log }
@@ -50,16 +46,13 @@ private final class LoggingDriver: AudioSessionDriver, @unchecked Sendable {
     }
     func describe() -> String { "" }
     func activate(_ setup: AudioSessionSetup) throws {
-        if lock.withLock({ refused.contains(setup) }) { throw HubProtocolError.invalidFrame }
         if lock.withLock({ defer { active = true }; return active }) { log.flagActivatedWhileActive() }
         log.append(.activate(setup))
     }
-    func deactivate() -> Bool {
+    func deactivate() {
         if let gate = lock.withLock({ defer { gate = nil }; return gate }) { gate.wait() }
-        if lock.withLock({ busy }) { return false }
         lock.withLock { active = false }
         log.append(.deactivate)
-        return true
     }
 }
 
@@ -208,7 +201,7 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
 
 @MainActor @Test func liveModeHoldsOneActivationForItsRepliesAndDeactivatesWhenItEnds() throws {
     let log = SessionLog(), audio = NativeTalkAudioSession(driver: LoggingDriver(log: log))
-    try audio.activateLive(ducked: true)
+    try audio.activateLive()
     try audio.activatePlayback()
     audio.releasePlayback()
     try audio.activatePlayback()
@@ -221,7 +214,7 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
     audio.releasePlayback()
     audio.drain()
     #expect(log.entries == [.activate(.recording), .deactivate])
-    try audio.activateLive(ducked: true)
+    try audio.activateLive()
     audio.releaseLive()
     audio.drain()
     #expect(log.entries == [.activate(.recording), .deactivate, .activate(.recording), .deactivate])
@@ -231,7 +224,7 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
 @MainActor @Test func aTalkDuringLiveModeUsesItsSessionWithoutActivatingOrDeactivating() throws {
     let log = SessionLog(), audio = NativeTalkAudioSession(driver: LoggingDriver(log: log))
     let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
-    try audio.activateLive(ducked: true)
+    try audio.activateLive()
     try talk(recorder, audio)
     #expect(log.entries == [.activate(.recording), .microphoneStarted, .microphoneStopped])
     audio.releaseLive()
@@ -247,7 +240,7 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
             calls.append("activate")
             if fail { fail = false; throw HubProtocolError.invalidFrame }
         }
-        func deactivate() -> Bool { calls.append("deactivate"); return true }
+        func deactivate() { calls.append("deactivate") }
         func outputs() -> [AudioOutput] { [] }
         func restoreDefaultMode() {}
         func describe() -> String { "" }
@@ -333,11 +326,11 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
     let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
     driver.connected = .external
     try capture.start { _ in }
-    #expect(log.entries == [.activate(.awaitingWakeWord), .defaultMode, .engineStarted(voiceProcessing: false)])
+    #expect(log.entries == [.activate(.recording), .defaultMode, .engineStarted(voiceProcessing: false)])
     capture.stop()
     driver.connected = .builtInSpeaker
     try capture.start { _ in }
-    #expect(log.entries.suffix(4) == [.deactivate, .activate(.awaitingWakeWord), .defaultMode, .engineStarted(voiceProcessing: true)])
+    #expect(log.entries.suffix(4) == [.deactivate, .activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true)])
 }
 
 @MainActor @Test func airPodsConnectedDuringLiveModeOnTheSpeakerTakeOverWithVoiceProcessingOff() throws {
@@ -424,169 +417,82 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
     #expect(log.entries.suffix(2) == [.engineStarted(voiceProcessing: true), .engineStarted(voiceProcessing: true)])
 }
 
-@MainActor @Test func liveModeWaitsWithMusicAtFullVolumeAndDucksOnlyBySwitchingItsSession() throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
+@MainActor @Test func liveModeActivatesItsDuckingSessionOnceAndReleasesItOnlyWhenItStops() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
     try capture.start { _ in }
-    #expect(log.entries == [.activate(.awaitingWakeWord), .defaultMode, .engineStarted(voiceProcessing: true)])
-    capture.duck(true)
-    #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true)])
-    let switched = log.entries.count
-    capture.duck(true)
-    #expect(log.entries.count == switched)
-    capture.duck(false)
-    #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.awaitingWakeWord), .defaultMode, .engineStarted(voiceProcessing: true)])
+    // AirPods connecting and leaving rebuild the engine on the same session.
+    driver.connected = .external
+    capture.routeChanged(newDevice: true)
+    driver.connected = .builtInSpeaker
+    capture.routeChanged(newDevice: false)
+    // A reply on the engine, then a Talk that pauses capture.
+    let reply = try #require(capture.speechOutput)
+    try reply.play(Data([1, 0])) {}
+    reply.stop()
+    capture.pause()
+    try talk(recorder, audio)
+    try capture.start { _ in }
+    audio.drain()
+    #expect(log.entries.filter { $0 == .activate(.recording) }.count == 1)
+    #expect(!log.entries.contains(.deactivate))
+    capture.stop()
+    audio.drain()
+    #expect(log.entries.last == .deactivate)
+    #expect(log.entries.filter { $0 == .deactivate }.count == 1)
     #expect(!log.activatedWhileActive)
 }
 
-@MainActor @Test(arguments: [AudioOutput.external, .builtInSpeaker])
-func aSwitchReadsTheRouteAgainSoAirPodsStayOffVoiceProcessing(connected: AudioOutput) throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
-    driver.connected = connected
+@MainActor @Test func aTalkDuringLiveModeRecordsOnItsKeptSessionInModeDefault() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
     try capture.start { _ in }
-    capture.duck(true)
-    capture.duck(false)
-    let speaker = connected == .builtInSpeaker
-    #expect(log.entries.filter { if case .engineStarted = $0 { true } else { false } }
-        == Array(repeating: .engineStarted(voiceProcessing: speaker), count: 3))
-    // AirPods connecting during an exchange on the speaker are found by the switch's route check.
-    driver.connected = .external
-    capture.duck(true)
-    #expect(log.entries.last == .engineStarted(voiceProcessing: false))
+    capture.pause()
+    try talk(recorder, audio)
+    try capture.start { _ in }
+    #expect(log.entries == [.activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true), .engineStopped, .defaultMode,
+                            .microphoneStarted, .microphoneStopped, .defaultMode, .engineStarted(voiceProcessing: true)])
 }
 
-@MainActor @Test func aSwitchWaitsForSpeechToStopAndAppliesOnlyTheLatestDuck() throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
+@MainActor @Test func aTalkPausingCaptureMidReplyKeepsTheSessionAfterTheReplyStops() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
     try capture.start { _ in }
-    capture.duck(true)
-    let chime = try #require(capture.speechOutput)
-    try chime.play(Data([1, 0])) {}
-    let before = log.entries.count
-    capture.duck(false); capture.duck(true); capture.duck(false)
-    #expect(log.entries.count == before)
-    chime.stop()
-    #expect(log.entries.suffix(6) == [.speechStopped, .engineStopped, .deactivate, .activate(.awaitingWakeWord), .defaultMode,
-                                      .engineStarted(voiceProcessing: true)])
     let reply = try #require(capture.speechOutput)
     try reply.play(Data([1, 0])) {}
-    capture.duck(true); capture.duck(false)
+    capture.pause()
     reply.stop()
-    #expect(log.entries.last == .speechStopped)
-}
-
-@MainActor @Test func aDuckAskedWhileCaptureIsStoppedAppliesAtTheNextStartWithoutASwitch() throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
-    let capture = liveCapture(log, driver, on: audio)
-    capture.duck(true)
-    #expect(log.entries.isEmpty)
-    try capture.start { _ in }
+    audio.drain()
+    #expect(log.entries.suffix(3) == [.speechStopped, .engineStopped, .defaultMode])
+    // Live mode turned off before the Talk ends releases the session.
     capture.stop()
-    capture.duck(false)
     audio.drain()
-    try capture.start { _ in }
-    #expect(log.entries == [.activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true), .engineStopped, .deactivate,
-                            .activate(.awaitingWakeWord), .defaultMode, .engineStarted(voiceProcessing: true)])
+    #expect(log.entries.last == .deactivate)
 }
 
-@MainActor @Test func whenIOSRefusesTheSwitchTheSessionKeepsItsDuckAndCaptureGoesOn() throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
-    var failures = 0
-    capture.onFailure = { failures += 1 }
-    try capture.start { _ in }
-    driver.refused = [.recording]
-    capture.duck(true)
-    #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.awaitingWakeWord), .defaultMode, .engineStarted(voiceProcessing: true)])
-    #expect(failures == 0 && capture.speechOutput != nil)
-    // The rest of the exchange keeps the refused duck instead of restarting the microphone at every voice state.
-    let refused = log.entries.count
-    capture.duck(true); capture.duck(true)
-    #expect(log.entries.count == refused)
-    // The next exchange tries again.
-    driver.refused = []
-    capture.duck(false); capture.duck(true)
-    #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true)])
-}
-
-@MainActor @Test func whenIOSRefusesBothSetupsLiveModeFailsVisiblyInsteadOfGoingDeaf() async throws {
+@MainActor @Test func liveModeTurnedOffDuringATalkDeactivatesOnceTheTalkStops() throws {
     let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
     let capture = liveCapture(log, driver, on: audio)
-    var failures = 0
-    capture.onFailure = { failures += 1 }
+    let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
     try capture.start { _ in }
-    driver.refused = [.recording, .awaitingWakeWord]
-    capture.duck(true)
+    capture.pause()
+    try recorder.start(limitReached: {}, failed: {})
+    capture.stop()
     audio.drain()
-    #expect(capture.speechOutput == nil)
-    #expect(log.entries.suffix(2) == [.engineStopped, .deactivate])
-    try await eventuallySession { failures == 1 }
+    #expect(!log.entries.contains(.deactivate))
+    _ = recorder.stop()
+    audio.drain()
+    #expect(log.entries.suffix(2) == [.microphoneStopped, .deactivate])
+    #expect(log.entries.filter { $0 == .deactivate }.count == 1)
 }
 
-@MainActor @Test func aSwitchFailingAsSpeechStartsLetsThePlayCallReturnBeforeLiveModeTurnsOff() async throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
-    let standard = LoggingSpeech(log: log), route = LiveSpeechRoute(standard: standard, capture: capture)
-    var failures = 0
-    capture.onFailure = { failures += 1 }
-    try capture.start { _ in }
-    driver.refused = [.recording, .awaitingWakeWord]
-    try route.play(Data([1, 0])) {}
-    // The failure runs `SpeechPlayer.stop` in the app, which must not land in the middle of `SpeechPlayer.append`.
-    #expect(failures == 0 && standard.finished.count == 1)
-    try await eventuallySession { failures == 1 }
-}
-
-@MainActor @Test func speechOnTheLiveEngineDucksMusicWhileTheHubIsIdleAndReturnsAfterIt() throws {
-    // A reply to a Talk plays while the Hub stays idle for this iPhone.
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
-    let route = LiveSpeechRoute(standard: LoggingSpeech(log: log), capture: capture)
-    try capture.start { _ in }
-    try route.play(Data([1, 0])) {}
-    #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true)])
-    let reply = try #require(capture.speechOutput as? LoggingLiveSpeech)
-    #expect(reply.playing)
-    let switched = log.entries.count
-    try route.play(Data([1, 0])) {}
-    #expect(log.entries.count == switched)
-    route.stop()
-    #expect(log.entries.suffix(6) == [.speechStopped, .engineStopped, .deactivate, .activate(.awaitingWakeWord), .defaultMode,
-                                      .engineStarted(voiceProcessing: true)])
-}
-
-@MainActor @Test func aClosingSoundAfterTheExchangeKeepsMusicDuckedUntilItEnds() throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
-    let route = LiveSpeechRoute(standard: LoggingSpeech(log: log), capture: capture)
-    try capture.start { _ in }
-    capture.duck(true)
-    let ducked = log.entries.count
-    try route.play(Data([1, 0])) {}
-    capture.duck(false)
-    #expect(log.entries.count == ducked)
-    route.stop()
-    #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.awaitingWakeWord), .defaultMode, .engineStarted(voiceProcessing: true)])
-}
-
-@MainActor @Test func aSessionIOSKeepsActiveIsNotGivenTheOtherSetup() throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
-    var failures = 0
-    capture.onFailure = { failures += 1 }
-    try capture.start { _ in }
-    driver.busy = true
-    capture.duck(true)
-    #expect(log.entries.suffix(3) == [.engineStopped, .defaultMode, .engineStarted(voiceProcessing: true)])
-    #expect(!log.entries.contains(.activate(.recording)) && failures == 0)
-    driver.busy = false
-    capture.duck(false); capture.duck(true)
-    #expect(log.entries.suffix(5) == [.engineStopped, .deactivate, .activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true)])
-}
-
-@MainActor @Test func aFailedSwitchCannotTurnOffACaptureThatStartedAgainBeforeItsReportRan() async throws {
-    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
-    var failures = 0
-    capture.onFailure = { failures += 1 }
-    try capture.start { _ in }
-    driver.refused = [.recording, .awaitingWakeWord]
-    capture.duck(true)
-    // An audio-session interruption ending runs a fresh start before the deferred report.
-    driver.refused = []
-    try capture.start { _ in }
-    for _ in 0..<20 { await Task.yield() }
-    #expect(failures == 0 && capture.speechOutput != nil)
+@MainActor @Test func aPauseWhileCaptureIsStoppedHoldsNothing() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    capture.pause()
+    capture.stop()
+    audio.drain()
+    #expect(log.entries.isEmpty)
 }
