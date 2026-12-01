@@ -7,6 +7,8 @@ import Observation
     /// `frames` runs on the audio thread with 16 kHz mono PCM16LE, each a whole number of 10 ms frames and at most 100 ms.
     func start(frames: @escaping @Sendable (Data) -> Void) throws
     func stop()
+    /// Ducks other audio during an exchange and leaves it at full volume otherwise; while capture is stopped, the next start applies it.
+    func duck(_ ducked: Bool)
     var onFailure: (@MainActor () -> Void)? { get set }
     /// Plays through the capture's engine, so voice processing, when on, cancels it as echo; nil while capture is stopped.
     var speechOutput: (any SpeechOutput)? { get }
@@ -39,7 +41,13 @@ private struct LiveFrame: Sendable {
 /// Off at every launch and never saved.
 @MainActor @Observable public final class LiveModeController {
     /// The Hub's voice floor as this iPhone sees it; every other Live mode iPhone sees `idle`.
-    public enum VoiceState: String, Sendable { case idle, listening, thinking, speaking, followUp = "follow_up" }
+    public enum VoiceState: String, Sendable {
+        case idle, listening, thinking, speaking, followUp = "follow_up", announce
+        /// Music ducks from the Wake word to the end of the exchange, and plays at full volume while Jarvis waits for it.
+        var ducksMusic: Bool { self != .idle }
+    }
+    /// The Hub sends `idle` just before the closing sound, so music stays ducked this long for it to start.
+    static let closingSoundWait = 1.0
     public static let onMessage = "Live mode on. Say “Jarvis” to talk."
     public static let textModeMessage = "Live mode needs Jarvis in voice mode on the Mac."
     public static let offlineMessage = "Live mode on. Listening starts when the Mac is back."
@@ -76,13 +84,16 @@ private struct LiveFrame: Sendable {
     private var frames: AsyncStream<LiveFrame>.Continuation?
     private var streaming: Task<Void, Never>?
     private var notice: Task<Void, Never>?
+    private let closingSleep: @Sendable (Double) async throws -> Void
+    private var unducking: Task<Void, Never>?
 
     public init(capture: any LiveCaptureSource, permission: @escaping @MainActor () async -> Bool,
                 sleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
                 now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
-                inactivitySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+                inactivitySleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+                closingSleep: @escaping @Sendable (Double) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.capture = capture; self.permission = permission; self.sleep = sleep
-        self.now = now; self.inactivitySleep = inactivitySleep
+        self.now = now; self.inactivitySleep = inactivitySleep; self.closingSleep = closingSleep
         capture.onFailure = { [weak self] in self?.captureFailed() }
     }
 
@@ -124,9 +135,22 @@ private struct LiveFrame: Sendable {
     public func receive(voiceState event: HubEvent) {
         guard !expireIfInactive(), isOn, let payload = try? event.decodePayload(VoiceStatePayload.self) else { return }
         let next = VoiceState(rawValue: payload.state) ?? .idle
-        let changed = next != voiceState
+        guard next != voiceState else { return }
+        setVoiceState(next, closingSoundFollows: true)
+        if next == .listening || next == .thinking { recordActivity() }
+    }
+
+    /// The duck follows the voice state at once, except that the return to idle waits for a closing sound that may follow it.
+    private func setVoiceState(_ next: VoiceState, closingSoundFollows: Bool = false) {
         voiceState = next
-        if changed, next == .listening || next == .thinking { recordActivity() }
+        unducking?.cancel(); unducking = nil
+        guard !next.ducksMusic, closingSoundFollows else { capture.duck(next.ducksMusic); return }
+        unducking = Task { [weak self, closingSleep] in
+            do { try await closingSleep(Self.closingSoundWait) } catch { return }
+            guard let self, !Task.isCancelled, self.voiceState == .idle else { return }
+            self.unducking = nil
+            self.capture.duck(false)
+        }
     }
 
     public func dropped(commandID: String) {
@@ -151,22 +175,22 @@ private struct LiveFrame: Sendable {
         guard interrupted != began else { return }
         interrupted = began
         guard !expireIfInactive() else { return }
-        if began { pauseCapture(); voiceState = .idle } else { _ = startCapture() }
+        if began { pauseCapture(); setVoiceState(.idle) } else { _ = startCapture() }
     }
 
     public func unpair() {
         generation &+= 1
         cancelInactivity()
         paired = false
-        request = nil; isOn = false; ready = false; audioReadyAt = nil; voiceState = .idle
-        show(nil); pauseCapture()
+        request = nil; isOn = false; ready = false; audioReadyAt = nil
+        show(nil); pauseCapture(); setVoiceState(.idle)
     }
 
     public func connectionChanged(ready: Bool) async {
         _ = expireIfInactive()
         guard self.ready != ready else { return }
         self.ready = ready
-        if !ready { voiceState = .idle; audioReadyAt = nil }
+        if !ready { setVoiceState(.idle); audioReadyAt = nil }
         else if isOn, request == nil { await requestLive() }
     }
 
@@ -207,8 +231,8 @@ private struct LiveFrame: Sendable {
     private func stopLive(message: String?, notifyHub: Bool = true) -> Task<Void, Never> {
         cancelInactivity()
         request = nil
-        isOn = false; audioReadyAt = nil; voiceState = .idle; show(message)
-        pauseCapture()
+        isOn = false; audioReadyAt = nil; show(message)
+        pauseCapture(); setVoiceState(.idle)
         // The Hub closes the socket on audio after Live mode is off, so the last frame goes before this command.
         let pending = streaming, owner = generation
         return Task {
@@ -374,7 +398,8 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     }
 }
 
-/// Captures and plays replies through one engine, with voice processing only while the iPhone's own outputs play (ADR 0032).
+/// Captures and plays replies through one engine, with voice processing only while the iPhone's own outputs play (ADR 0032),
+/// and switches its session between ducking other audio and leaving it alone as Live mode asks (ADR 0037).
 @MainActor public final class NativeLiveCaptureSource: LiveCaptureSource {
     private let session: NativeTalkAudioSession
     private let makeEngine: @MainActor (_ voiceProcessing: Bool) throws -> any LiveAudioEngine
@@ -382,6 +407,9 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     private var capturing = false
     /// The route wants the other voice-processing setting once no reply plays on the engine.
     private var rebuildPending = false
+    /// The duck Live mode asks for, and the one the active session was activated with.
+    private var ducked = false
+    private var sessionDucked = false
     private var frames: (@Sendable (Data) -> Void)?
     private var routeObserver: AnyCancellable?
     private var generation = UUID()
@@ -403,7 +431,8 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
             self.frames = frames; capturing = true
             return
         }
-        try session.activateLive()
+        try session.activateLive(ducked: ducked)
+        sessionDucked = ducked
         do { try build(frames: frames, tap: handler) } catch { shutDown(); throw error }
         #if os(iOS)
         routeObserver = Self.observeRouteChanges { [weak self] newDevice in self?.routeChanged(newDevice: newDevice) }
@@ -428,23 +457,39 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
         log("route changed\(newDevice ? ", new device" : "")")
         guard LiveEchoCancellation.needsRebuild(voiceProcessing: engine.voiceProcessing, outputs: outputs, newDevice: newDevice) else { return }
         rebuildPending = true
-        // A reply keeps the engine it started on, so the rebuild waits for it rather than cutting it off.
-        if engine.speech.playing { whenSpeechStops(engine); log("rebuild waits for the reply") } else { rebuild() }
+        restartWhenQuiet()
     }
 
-    private func rebuild() {
+    public func duck(_ ducked: Bool) {
+        self.ducked = ducked
+        restartWhenQuiet()
+    }
+
+    /// A chime, reply or closing sound keeps the engine it started on, so a rebuild or a switch waits for it rather than cutting it off.
+    private func restartWhenQuiet() {
+        guard let engine, rebuildPending || ducked != sessionDucked else { return }
+        if engine.speech.playing { whenSpeechStops(engine); log("restart waits for speech") } else { restart() }
+    }
+
+    private func restart() {
         guard capturing, let frames, let engine else { return }
         rebuildPending = false
+        let stopped = ContinuousClock.now
         engine.stop(); self.engine = nil
-        do { try build(frames: frames, tap: Self.makeTapHandler(frames: frames)) }
-        catch { shutDown(); onFailure?() }
+        do {
+            if ducked != sessionDucked {
+                sessionDucked = try session.switchLive(ducked: ducked)
+                if sessionDucked != ducked { log("iOS refused the switch; the session kept its duck") }
+            }
+            try build(frames: frames, tap: Self.makeTapHandler(frames: frames, silenceSince: stopped))
+        } catch { shutDown(); onFailure?() }
     }
 
     private func whenSpeechStops(_ engine: any LiveAudioEngine) {
         let owner = generation
         engine.speech.whenStopped = { [weak self] in
             guard let self, self.generation == owner else { return }
-            if !self.capturing { self.shutDown() } else if self.rebuildPending { self.rebuild() }
+            if !self.capturing { self.shutDown() } else { self.restartWhenQuiet() }
         }
     }
 
@@ -480,10 +525,16 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     }
 
     // Core Audio invokes this closure on its render thread, outside the main actor.
-    nonisolated static func makeTapHandler(frames: @escaping @Sendable (Data) -> Void) throws -> AVAudioNodeTapBlock {
+    nonisolated static func makeTapHandler(frames: @escaping @Sendable (Data) -> Void,
+                                           silenceSince stopped: ContinuousClock.Instant? = nil) throws -> AVAudioNodeTapBlock {
         let chunker = LiveFrameChunker(deliver: frames)
         let sink = try NativePCMConverter { chunker.append($0) }
-        return { pcm, _ in sink.receive(pcm) }
+        let gap = LiveGapSilence(since: stopped)
+        return { pcm, _ in
+            let buffered = pcm.format.sampleRate > 0 ? Double(pcm.frameLength) / pcm.format.sampleRate : 0
+            if let silence = gap.take(at: .now, buffered: buffered) { chunker.append(silence) }
+            sink.receive(pcm)
+        }
     }
 
     public func stop() {
@@ -504,6 +555,30 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     private func log(_ event: String) {
         let voiceProcessing = engine?.voiceProcessing == true ? "on" : "off", session = session.describeLive()
         TalkAudioLog.log.notice("\(event, privacy: .public); voice processing \(voiceProcessing, privacy: .public); \(session, privacy: .public)")
+    }
+}
+
+/// The silence that stands in for audio the microphone missed while a restart stopped it.
+/// The Hub stamps uplinked audio by sample count, so a gap left out would make every later frame look early to it.
+final class LiveGapSilence: @unchecked Sendable {
+    /// The Hub re-anchors its stamps after a pause longer than this (`UPLINK_GAP_S`), so a longer gap needs no filling.
+    static let longestFill = Duration.milliseconds(500)
+    private var stopped: ContinuousClock.Instant?
+    init(since stopped: ContinuousClock.Instant?) { self.stopped = stopped }
+
+    // Called only from the one render thread, on each buffer; only the first one gets the silence.
+    func take(at now: ContinuousClock.Instant, buffered seconds: Double) -> Data? {
+        guard let stopped else { return nil }
+        self.stopped = nil
+        let firstSample = now.advanced(by: .seconds(-seconds))
+        return Self.silence(for: stopped.duration(to: firstSample))
+    }
+
+    /// Whole 10 ms frames of 16 kHz PCM16 zeros, rounded down.
+    static func silence(for gap: Duration) -> Data? {
+        guard gap > .zero, gap <= longestFill else { return nil }
+        let frames = Int(gap / .milliseconds(10))
+        return frames > 0 ? Data(count: frames * LiveFrameChunker.frameBytes) : nil
     }
 }
 

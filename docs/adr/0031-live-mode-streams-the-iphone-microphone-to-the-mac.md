@@ -8,7 +8,7 @@ This changes ADR 0025 in one respect: while Live mode is on, audio goes up conti
 
 The User decided this on 2026-11-23.
 
-Since ADR 0032, Live mode's session ducks other audio instead of stopping it and records from the iPhone's microphone. iOS's echo cancellation runs only while the iPhone's own speaker plays: with AirPods or headphones, Live mode turns it off so they stay in A2DP.
+Since ADR 0032, Live mode's session never stops other audio and records from the iPhone's microphone. Since ADR 0037, it leaves music at full volume while it waits for the Wake word and ducks it from the Wake word to the end of the exchange, switching its session between the two. iOS's echo cancellation runs only while the iPhone's own speaker plays: with AirPods or headphones, Live mode turns it off so they stay in A2DP.
 
 ## Considered Options
 

@@ -16,6 +16,10 @@ import Testing
         starts += 1; active = true; sink = frames
     }
     func stop() { active = false }
+    /// Every duck Live mode asked for, in order.
+    var ducks: [Bool] = []
+    var ducked: Bool { ducks.last ?? false }
+    func duck(_ ducked: Bool) { ducks.append(ducked) }
     /// Delivers PCM as the native tap would, still after stop, like a render callback already in flight.
     func emit(_ bytes: Data) { sink?(bytes) }
 }
@@ -23,6 +27,7 @@ import Testing
 @MainActor private final class LiveRig {
     let socket = FakeSocket(), capture = FakeLiveCapture(), sleeper = FakeSleeper(), orbFrames = FakeSleeper()
     let inactivity = FakeSleeper()
+    let closing = FakeSleeper()
     let clock = LiveInactivityClock()
     /// Plays whatever the Live mode capture doesn't, as `NativeSpeechOutput` does in the app.
     let standard = FakeSpeechOutput()
@@ -36,7 +41,7 @@ import Testing
     init() throws {
         let store = MemoryPairingStore(); store.record = try testPairingCredentials()
         let socket = socket, capture = capture, sleeper = sleeper, orbFrames = orbFrames
-        let transport = FakeTransport(first: socket), retry = retry, inactivity = inactivity, clock = clock
+        let transport = FakeTransport(first: socket), retry = retry, inactivity = inactivity, clock = clock, closing = closing
         self.transport = transport
         var rig: LiveRig?
         let live = LiveModeController(capture: capture, permission: {
@@ -44,7 +49,7 @@ import Testing
         }, sleep: { try await sleeper.sleep($0) }, now: { clock.now }, inactivitySleep: { duration in
             let parts = duration.components
             try await inactivity.sleep(Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
-        })
+        }, closingSleep: { try await closing.sleep($0) })
         let player = SpeechPlayer(session: SpeechSession(), output: LiveSpeechRoute(standard: standard, capture: capture))
         session = AppSession(store: store, makeClient: { _ in
             HubClient(transport: HubTransport(connect: { await transport.connect($0) }), sleep: { try await retry.sleep($0) })
@@ -107,6 +112,72 @@ private let tenMilliseconds = Data(repeating: 7, count: 320)
 @MainActor private final class LiveInactivityClock {
     var now = ContinuousClock.now
     func advance(_ seconds: Int) { now = now.advanced(by: .seconds(seconds)) }
+}
+
+@Test func musicDucksInEveryVoiceStateButIdle() {
+    typealias State = LiveModeController.VoiceState
+    #expect(!State.idle.ducksMusic)
+    for state in [State.listening, .thinking, .speaking, .followUp, .announce] { #expect(state.ducksMusic) }
+    #expect(State(rawValue: "announce") == .announce && State(rawValue: "follow_up") == .followUp)
+    #expect(AudioSessionSetup.live(ducked: true) == .recording)
+    #expect(AudioSessionSetup.live(ducked: false) == .awaitingWakeWord)
+}
+
+@MainActor @Test func musicDucksAtTheWakeWordAndReturnsOnlyAfterTheClosingSoundCouldStart() async throws {
+    let rig = try LiveRig()
+    try await rig.connect()
+    try await rig.turnOn()
+    #expect(!rig.capture.ducked)
+    // The Hub publishes listening the moment it hears the Wake word, ahead of the chime.
+    try await rig.voiceState(2, "listening")
+    #expect(rig.capture.ducks == [true])
+    for (seq, state) in [(3, "thinking"), (4, "speaking"), (5, "follow_up"), (6, "announce"), (7, "listening")] {
+        try await rig.voiceState(seq, state)
+    }
+    #expect(rig.capture.ducks.allSatisfy { $0 })
+    try await rig.voiceState(8, "idle")
+    #expect(rig.capture.ducked)
+    try await eventuallySession { await rig.closing.pending == 1 }
+    #expect(await rig.closing.waits == [LiveModeController.closingSoundWait])
+    await rig.closing.advance()
+    try await eventuallySession { !rig.capture.ducked }
+    #expect(rig.session.liveMode.isOn && rig.capture.active)
+    await rig.session.unpair()
+}
+
+@MainActor @Test func aWakeWordDuringTheClosingWaitKeepsMusicDucked() async throws {
+    let rig = try LiveRig()
+    try await rig.connect()
+    try await rig.turnOn()
+    try await rig.voiceState(2, "listening")
+    try await rig.voiceState(3, "idle")
+    try await eventuallySession { await rig.closing.pending == 1 }
+    try await rig.voiceState(4, "listening")
+    try await eventuallySession { await rig.closing.pending == 0 }
+    await rig.closing.advance()
+    #expect(rig.capture.ducks == [true, true])
+    await rig.session.unpair()
+}
+
+@MainActor @Test(arguments: ["interruption", "outage", "off"])
+func musicReturnsToFullVolumeAtOnceWhenTheExchangeIsCutShort(cause: String) async throws {
+    let rig = try LiveRig()
+    try await rig.connect()
+    try await rig.turnOn()
+    try await rig.voiceState(2, "listening")
+    switch cause {
+    case "interruption": rig.session.audioInterrupted(true)
+    case "outage": await rig.socket.close()
+    default: await rig.session.liveMode.toggle()
+    }
+    try await eventuallySession { !rig.capture.ducked }
+    #expect(rig.session.liveMode.voiceState == .idle && rig.session.liveMode.isOn == (cause != "off"))
+    #expect(await rig.closing.pending == 0)
+    if cause == "interruption" {
+        rig.session.audioInterrupted(false)
+        #expect(rig.capture.active && !rig.capture.ducked)
+    }
+    await rig.session.unpair()
 }
 
 @MainActor @Test func liveModeExpiresAtThirtyMinutesEvenBeforeASuspendedTimerResumes() async throws {
@@ -966,12 +1037,44 @@ func liveModeRearmsWithAFreshCommandOnReconnectAndNeverSendsOldFrames(background
     #expect(chunks.first?.prefix(4) == Data([0, 64, 0, 64]))
 }
 
+@Test func theMicrophoneGapOfARestartIsFilledWithWholeFramesOfSilence() {
+    #expect(LiveGapSilence.silence(for: .milliseconds(200))?.count == 20 * LiveFrameChunker.frameBytes)
+    #expect(LiveGapSilence.silence(for: .milliseconds(205))?.count == 20 * LiveFrameChunker.frameBytes)
+    #expect(LiveGapSilence.silence(for: .milliseconds(5)) == nil)
+    #expect(LiveGapSilence.silence(for: .zero) == nil)
+    // The Hub re-anchors after a longer pause, so silence there would only push its stamps late.
+    #expect(LiveGapSilence.silence(for: .milliseconds(600)) == nil)
+}
+
+@Test func aRestartedTapSendsTheGapAsSilenceBeforeItsFirstAudio() async throws {
+    let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false))
+    let chunks = LiveChunks()
+    let handler = try NativeLiveCaptureSource.makeTapHandler(frames: { chunks.add($0) },
+                                                              silenceSince: ContinuousClock.now.advanced(by: .milliseconds(-250)))
+    for _ in 0..<2 {
+        let pcm = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_600))
+        pcm.frameLength = 1_600
+        for index in 0..<1_600 { pcm.floatChannelData![0][index] = 0.5 }
+        let call = LiveTapCall(handler: handler, pcm: pcm)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { call.run(); continuation.resume() }
+        }
+    }
+    let bytes = chunks.all
+    // The tone's samples are 0x4000, whose low byte is zero too, so whole samples are counted.
+    let silent = bytes.prefix { $0 == 0 }.count / 2 * 2
+    // The first buffer's 100 ms were recorded before it arrived, so about 150 ms of the 250 ms went unrecorded.
+    #expect(silent % LiveFrameChunker.frameBytes == 0 && (15...17).contains(silent / LiveFrameChunker.frameBytes))
+    #expect(bytes.count == silent + 2 * 3_200)
+}
+
 private final class LiveChunks: @unchecked Sendable {
     private let lock = NSLock()
     private var received: [Data] = []
     func add(_ data: Data) { lock.withLock { received.append(data) } }
     var sizes: [Int] { lock.withLock { received.map(\.count) } }
     var first: Data? { lock.withLock { received.first } }
+    var all: Data { lock.withLock { received.reduce(Data(), +) } }
 }
 
 // Each call hands its PCM to one background queue and is awaited before the chunks are read.

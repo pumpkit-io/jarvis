@@ -12,7 +12,13 @@ import os
 }
 
 /// The audio session setups the app uses; each maps to one category, mode and option set.
-enum AudioSessionSetup: Equatable, Sendable { case recording, playback }
+enum AudioSessionSetup: Equatable, Sendable {
+    case recording, playback
+    /// Live mode waiting for the Wake word: it records and mixes with other audio, which keeps its full volume.
+    case awaitingWakeWord
+    /// Live mode ducks other audio only during an exchange (ADR 0037).
+    static func live(ducked: Bool) -> Self { ducked ? .recording : .awaitingWakeWord }
+}
 
 /// An output port as Live mode's echo cancellation sees it.
 enum AudioOutput: Equatable, Sendable { case builtInSpeaker, builtInReceiver, external }
@@ -43,6 +49,7 @@ final class NativeAudioSessionDriver: AudioSessionDriver {
         let rate = session.sampleRate, buffer = session.ioBufferDuration
         switch setup {
         case .recording: try session.setCategory(.playAndRecord, mode: .default, options: NativeTalkAudioSession.recordingOptions)
+        case .awaitingWakeWord: try session.setCategory(.playAndRecord, mode: .default, options: NativeTalkAudioSession.awaitingWakeWordOptions)
         case .playback: try session.setCategory(.playback, mode: .spokenAudio, options: NativeTalkAudioSession.playbackOptions)
         }
         // Asks for the format the hardware already runs, so joining it does not restart other apps' audio at a new one (ADR 0033).
@@ -131,6 +138,8 @@ private final class RecordingClaim: @unchecked Sendable {
     #if os(iOS)
     /// Music ducks instead of stopping, AirPods stay in A2DP, and the iPhone's microphone records (ADR 0032).
     public nonisolated static let recordingOptions: AVAudioSession.CategoryOptions = [.mixWithOthers, .duckOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+    /// Live mode between exchanges: the recording options without the duck, so music plays at its own level (ADR 0037).
+    public nonisolated static let awaitingWakeWordOptions: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
     /// Music ducks under speech and a podcast pauses; music returns when the session deactivates, and the podcast resumes.
     public nonisolated static let playbackOptions: AVAudioSession.CategoryOptions = [.mixWithOthers, .duckOthers, .interruptSpokenAudioAndMixWithOthers]
     #endif
@@ -140,10 +149,20 @@ private final class RecordingClaim: @unchecked Sendable {
     /// Waits until the audio queue has run everything given to it so far.
     func drain() { queue.sync {} }
 
-    public func activateLive() throws {
+    public func activateLive(ducked: Bool) throws {
         guard owner != .recording else { throw HubProtocolError.invalidFrame }
-        try queue.sync { [hardware] in try hardware.activate(.recording) }
+        try queue.sync { [hardware] in try hardware.activate(.live(ducked: ducked)) }
         live = true
+    }
+    /// Starts or ends Live mode's duck by deactivating and reactivating its session; call it only with the microphone stopped.
+    /// If iOS refuses the new setup the old one comes back, so the answer is the duck the session has; it throws only when both fail.
+    func switchLive(ducked: Bool) throws -> Bool {
+        guard live else { throw HubProtocolError.invalidFrame }
+        return try queue.sync { [hardware] in
+            hardware.deactivate()
+            do { try hardware.activate(.live(ducked: ducked)); return ducked }
+            catch { try hardware.activate(.live(ducked: !ducked)); return !ducked }
+        }
     }
     /// Where Live mode's active session plays now.
     func liveOutputs() -> [AudioOutput] { queue.sync { [hardware] in hardware.outputs() } }
