@@ -11,11 +11,18 @@ import Testing
     let speech = FakeSpeechOutput()
     var speechOutput: (any SpeechOutput)? { active ? speech : nil }
     private var sink: (@Sendable (Data) -> Void)?
+    /// Whether the ducking session is held: from a start until `stop`, through `pause`.
+    var sessionHeld = false
+    var sessionReleases = 0
     func start(frames: @escaping @Sendable (Data) -> Void) throws {
         if fails { throw HubProtocolError.invalidFrame }
-        starts += 1; active = true; sink = frames
+        starts += 1; active = true; sink = frames; sessionHeld = true
     }
-    func stop() { active = false }
+    func stop() {
+        active = false
+        if sessionHeld { sessionHeld = false; sessionReleases += 1 }
+    }
+    func pause() { active = false }
     /// Delivers PCM as the native tap would, still after stop, like a render callback already in flight.
     func emit(_ bytes: Data) { sink?(bytes) }
 }
@@ -107,6 +114,20 @@ private let tenMilliseconds = Data(repeating: 7, count: 320)
 @MainActor private final class LiveInactivityClock {
     var now = ContinuousClock.now
     func advance(_ seconds: Int) { now = now.advanced(by: .seconds(seconds)) }
+}
+
+@MainActor @Test func voiceStatesNeverRestartCaptureOrReleaseTheDuckingSession() async throws {
+    let rig = try LiveRig()
+    try await rig.connect()
+    try await rig.turnOn()
+    for (seq, state) in [(2, "listening"), (3, "thinking"), (4, "speaking"), (5, "follow_up"), (6, "announce"), (7, "idle"),
+                         (8, "listening"), (9, "idle")] {
+        try await rig.voiceState(seq, state)
+    }
+    #expect(rig.capture.active && rig.capture.starts == 1 && rig.capture.sessionReleases == 0)
+    await rig.session.liveMode.toggle()
+    #expect(!rig.capture.active && rig.capture.sessionReleases == 1)
+    await rig.session.unpair()
 }
 
 @MainActor @Test func liveModeExpiresAtThirtyMinutesEvenBeforeASuspendedTimerResumes() async throws {
@@ -449,8 +470,11 @@ func aTalkPausesLiveFramesFromItsPressUntilItIsSentOrDiscarded(ending: String) a
     try await Task.sleep(for: .milliseconds(20))
     #expect(await rig.socket.binarySent.count == 1)
 
+    // Music stays ducked through the Talk: Live mode keeps its session.
+    #expect(rig.capture.sessionHeld && rig.capture.sessionReleases == 0)
+
     if ending == "send" { await rig.session.talk.send() } else { await rig.session.talk.discard() }
-    #expect(rig.capture.active && rig.capture.starts == 2)
+    #expect(rig.capture.active && rig.capture.starts == 2 && rig.capture.sessionReleases == 0)
     rig.capture.emit(Data(repeating: 9, count: 320))
     try await eventuallySession { await rig.socket.binarySent.count == 2 }
     #expect(await rig.socket.binarySent.last == Data(repeating: 9, count: 320))
@@ -463,6 +487,7 @@ func aTalkPausesLiveFramesFromItsPressUntilItIsSentOrDiscarded(ending: String) a
     try await rig.turnOn()
     await rig.session.talk.press()
     await rig.session.liveMode.toggle()
+    #expect(!rig.capture.sessionHeld && rig.capture.sessionReleases == 1)
     await rig.session.talk.send()
     #expect(!rig.session.liveMode.isOn && !rig.capture.active && rig.capture.starts == 1)
     #expect(await rig.setLiveCommands().map(\.payload) == [["on": .bool(true)], ["on": .bool(false)]])

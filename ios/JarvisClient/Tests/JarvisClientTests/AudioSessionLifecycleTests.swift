@@ -7,7 +7,9 @@ import Testing
 private final class SessionLog: @unchecked Sendable {
     enum Entry: Equatable {
         case activate(AudioSessionSetup), deactivate, microphoneStarted, microphoneStopped, speechStopped
-        case defaultMode, engineStarted(voiceProcessing: Bool), engineStopped
+        case prepare(AudioSessionSetup), defaultMode, engineStarted(voiceProcessing: Bool), engineStopped
+        /// Voice processing moved the active session into `voiceChat`, the change that stopped music on the speaker route.
+        case voiceChatOnActiveSession
     }
     private let lock = NSLock()
     private var recorded: [Entry] = []
@@ -36,17 +38,29 @@ private final class LoggingDriver: AudioSessionDriver, @unchecked Sendable {
     var gate: DispatchSemaphore?
     /// Where iOS routes the session in mode `default`.
     var connected = AudioOutput.builtInSpeaker
-    /// Set by an engine with voice processing on; its route has no A2DP output, so it always plays from the speaker.
-    var voiceChat = false
+    /// The `voiceChat` route has no A2DP output, so it always plays from the speaker.
+    private var voiceChat = false
+    /// Stands in for iOS refusing `voiceChat` with the ducking options.
+    var refusesVoiceProcessing = false
     init(log: SessionLog) { self.log = log }
     func outputs() -> [AudioOutput] { lock.withLock { [voiceChat ? .builtInSpeaker : connected] } }
     func restoreDefaultMode() {
         lock.withLock { voiceChat = false }
         log.append(.defaultMode)
     }
+    /// What enabling voice processing does to the session: `voiceChat`, changed on the spot if the session is active in another mode.
+    func voiceProcessingEnabled() {
+        let changed = lock.withLock { defer { voiceChat = true }; return active && !voiceChat }
+        if changed { log.append(.voiceChatOnActiveSession) }
+    }
     func describe() -> String { "" }
+    func prepare(_ setup: AudioSessionSetup) throws {
+        lock.withLock { voiceChat = setup == .voiceProcessing }
+        log.append(.prepare(setup))
+    }
     func activate(_ setup: AudioSessionSetup) throws {
-        if lock.withLock({ defer { active = true }; return active }) { log.flagActivatedWhileActive() }
+        if setup == .voiceProcessing, refusesVoiceProcessing { throw HubProtocolError.invalidFrame }
+        if lock.withLock({ defer { active = true; voiceChat = setup == .voiceProcessing }; return active }) { log.flagActivatedWhileActive() }
         log.append(.activate(setup))
     }
     func deactivate() {
@@ -206,18 +220,18 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
     audio.releasePlayback()
     try audio.activatePlayback()
     audio.drain()
-    #expect(log.entries == [.activate(.recording)])
+    #expect(log.entries == [.prepare(.recording), .activate(.voiceProcessing)])
     // A reply still playing on Live mode's engine keeps the session until it stops.
     audio.releaseLive()
     audio.drain()
-    #expect(log.entries == [.activate(.recording)])
+    #expect(log.entries == [.prepare(.recording), .activate(.voiceProcessing)])
     audio.releasePlayback()
     audio.drain()
-    #expect(log.entries == [.activate(.recording), .deactivate])
+    #expect(log.entries == [.prepare(.recording), .activate(.voiceProcessing), .deactivate])
     try audio.activateLive()
     audio.releaseLive()
     audio.drain()
-    #expect(log.entries == [.activate(.recording), .deactivate, .activate(.recording), .deactivate])
+    #expect(log.entries == [.prepare(.recording), .activate(.voiceProcessing), .deactivate, .prepare(.recording), .activate(.voiceProcessing), .deactivate])
     #expect(!log.activatedWhileActive)
 }
 
@@ -226,7 +240,7 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
     let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
     try audio.activateLive()
     try talk(recorder, audio)
-    #expect(log.entries == [.activate(.recording), .microphoneStarted, .microphoneStopped])
+    #expect(log.entries == [.prepare(.recording), .activate(.voiceProcessing), .microphoneStarted, .microphoneStopped])
     audio.releaseLive()
     audio.drain()
     #expect(log.entries.last == .deactivate)
@@ -244,6 +258,7 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
         func outputs() -> [AudioOutput] { [] }
         func restoreDefaultMode() {}
         func describe() -> String { "" }
+        func prepare(_ setup: AudioSessionSetup) throws {}
     }
     let driver = FailingOnce(), audio = NativeTalkAudioSession(driver: driver)
     #expect(throws: HubProtocolError.invalidFrame) { try audio.activatePlayback() }
@@ -317,20 +332,43 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
 @MainActor private func liveCapture(_ log: SessionLog, _ driver: LoggingDriver,
                                      on audio: NativeTalkAudioSession? = nil) -> NativeLiveCaptureSource {
     NativeLiveCaptureSource(session: audio ?? NativeTalkAudioSession(driver: driver)) { voiceProcessing in
-        if voiceProcessing { driver.voiceChat = true }
+        if voiceProcessing { driver.voiceProcessingEnabled() }
         return LoggingEngine(log: log, voiceProcessing: voiceProcessing)
     }
 }
 
-@MainActor @Test func liveModeOnAirPodsCapturesWithoutVoiceProcessingAndOnTheSpeakerWithIt() throws {
+@MainActor @Test func liveModeOnAirPodsActivatesInModeDefaultAndCapturesWithoutVoiceProcessing() throws {
     let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
     driver.connected = .external
     try capture.start { _ in }
-    #expect(log.entries == [.activate(.recording), .defaultMode, .engineStarted(voiceProcessing: false)])
-    capture.stop()
-    driver.connected = .builtInSpeaker
+    #expect(log.entries == [.prepare(.recording), .activate(.recording), .engineStarted(voiceProcessing: false)])
+}
+
+@MainActor @Test func liveModeOnTheSpeakerActivatesAlreadyInVoiceChatSoVoiceProcessingNeverChangesTheActiveSession() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
     try capture.start { _ in }
-    #expect(log.entries.suffix(4) == [.deactivate, .activate(.recording), .defaultMode, .engineStarted(voiceProcessing: true)])
+    // The route is read on the inactive session in mode default, where AirPods would show.
+    #expect(log.entries == [.prepare(.recording), .activate(.voiceProcessing), .engineStarted(voiceProcessing: true)])
+    capture.stop()
+    driver.connected = .external
+    try capture.start { _ in }
+    #expect(log.entries.suffix(4) == [.deactivate, .prepare(.recording), .activate(.recording), .engineStarted(voiceProcessing: false)])
+    #expect(!log.entries.contains(.voiceChatOnActiveSession))
+}
+
+@MainActor @Test func liveModeOnTheSpeakerStillStartsWhenIOSRefusesVoiceChatWithTheDuckingOptions() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), capture = liveCapture(log, driver)
+    driver.refusesVoiceProcessing = true
+    try capture.start { _ in }
+    #expect(log.entries == [.prepare(.recording), .activate(.recording), .voiceChatOnActiveSession, .engineStarted(voiceProcessing: true)])
+}
+
+@MainActor @Test func liveModeStartedDuringAReplyReadsTheRouteWithoutReconfiguringTheActiveSessionFirst() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    try audio.activatePlayback()
+    try capture.start { _ in }
+    #expect(log.entries == [.activate(.playback), .activate(.voiceProcessing), .engineStarted(voiceProcessing: true)])
 }
 
 @MainActor @Test func airPodsConnectedDuringLiveModeOnTheSpeakerTakeOverWithVoiceProcessingOff() throws {
@@ -355,7 +393,8 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
     #expect(log.entries.last == .engineStarted(voiceProcessing: false))
     driver.connected = .builtInSpeaker
     capture.routeChanged(newDevice: false)
-    #expect(log.entries.suffix(3) == [.engineStopped, .defaultMode, .engineStarted(voiceProcessing: true)])
+    // AirPods leaving is the one place voice processing still changes the active session's mode.
+    #expect(log.entries.suffix(4) == [.engineStopped, .defaultMode, .voiceChatOnActiveSession, .engineStarted(voiceProcessing: true)])
 }
 
 @MainActor @Test func aRouteChangeDuringAReplyRebuildsOnlyOnceTheReplyStops() throws {
@@ -415,4 +454,97 @@ private final class LoggingCapture: TalkCaptureSource, @unchecked Sendable {
     engine.configurationChanged?()
     #expect(engines.count == 1)
     #expect(log.entries.suffix(2) == [.engineStarted(voiceProcessing: true), .engineStarted(voiceProcessing: true)])
+}
+
+@MainActor @Test func liveModeActivatesItsDuckingSessionOnceAndReleasesItOnlyWhenItStops() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
+    try capture.start { _ in }
+    // AirPods connecting and leaving rebuild the engine on the same session.
+    driver.connected = .external
+    capture.routeChanged(newDevice: true)
+    driver.connected = .builtInSpeaker
+    capture.routeChanged(newDevice: false)
+    // A reply on the engine, then a Talk that pauses capture.
+    let reply = try #require(capture.speechOutput)
+    try reply.play(Data([1, 0])) {}
+    reply.stop()
+    capture.pause()
+    try talk(recorder, audio)
+    try capture.start { _ in }
+    audio.drain()
+    #expect(log.entries.filter { if case .activate = $0 { true } else { false } }.count == 1)
+    #expect(!log.entries.contains(.deactivate))
+    capture.stop()
+    audio.drain()
+    #expect(log.entries.last == .deactivate)
+    #expect(log.entries.filter { $0 == .deactivate }.count == 1)
+    #expect(!log.activatedWhileActive)
+}
+
+@MainActor @Test func aTalkDuringLiveModeOnTheSpeakerRecordsOnItsKeptSessionWithoutChangingItsMode() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
+    try capture.start { _ in }
+    capture.pause()
+    try talk(recorder, audio)
+    try capture.start { _ in }
+    #expect(log.entries == [.prepare(.recording), .activate(.voiceProcessing), .engineStarted(voiceProcessing: true), .engineStopped,
+                            .microphoneStarted, .microphoneStopped, .engineStarted(voiceProcessing: true)])
+}
+
+@MainActor @Test func aTalkDuringLiveModeOnAirPodsRecordsOnItsKeptSessionInModeDefault() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
+    driver.connected = .external
+    try capture.start { _ in }
+    capture.pause()
+    try talk(recorder, audio)
+    try capture.start { _ in }
+    #expect(log.entries == [.prepare(.recording), .activate(.recording), .engineStarted(voiceProcessing: false), .engineStopped,
+                            .microphoneStarted, .microphoneStopped, .engineStarted(voiceProcessing: false)])
+}
+
+@MainActor @Test func aTalkPausingCaptureMidReplyKeepsTheSessionAfterTheReplyStops() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    try capture.start { _ in }
+    let reply = try #require(capture.speechOutput)
+    try reply.play(Data([1, 0])) {}
+    capture.pause()
+    reply.stop()
+    audio.drain()
+    #expect(log.entries.suffix(2) == [.speechStopped, .engineStopped])
+    // Live mode turned off before the Talk ends releases the session.
+    capture.stop()
+    audio.drain()
+    #expect(log.entries.last == .deactivate)
+}
+
+@MainActor @Test func liveModeTurnedOffDuringATalkDeactivatesOnceTheTalkStops() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    let recorder = NativeTalkRecorder(session: audio, source: LoggingCapture(log: log))
+    try capture.start { _ in }
+    capture.pause()
+    try recorder.start(limitReached: {}, failed: {})
+    capture.stop()
+    audio.drain()
+    #expect(!log.entries.contains(.deactivate))
+    _ = recorder.stop()
+    audio.drain()
+    #expect(log.entries.suffix(2) == [.microphoneStopped, .deactivate])
+    #expect(log.entries.filter { $0 == .deactivate }.count == 1)
+}
+
+@MainActor @Test func aPauseWhileCaptureIsStoppedHoldsNothing() throws {
+    let log = SessionLog(), driver = LoggingDriver(log: log), audio = NativeTalkAudioSession(driver: driver)
+    let capture = liveCapture(log, driver, on: audio)
+    capture.pause()
+    capture.stop()
+    audio.drain()
+    #expect(log.entries.isEmpty)
 }

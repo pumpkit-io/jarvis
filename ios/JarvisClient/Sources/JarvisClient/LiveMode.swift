@@ -6,7 +6,10 @@ import Observation
 @MainActor public protocol LiveCaptureSource: AnyObject {
     /// `frames` runs on the audio thread with 16 kHz mono PCM16LE, each a whole number of 10 ms frames and at most 100 ms.
     func start(frames: @escaping @Sendable (Data) -> Void) throws
+    /// Stops capture and releases the session, which returns other audio to its own level.
     func stop()
+    /// Stops capture for a Talk but keeps the session, so other audio stays ducked until `start` or `stop` (ADR 0037).
+    func pause()
     var onFailure: (@MainActor () -> Void)? { get set }
     /// Plays through the capture's engine, so voice processing, when on, cancels it as echo; nil while capture is stopped.
     var speechOutput: (any SpeechOutput)? { get }
@@ -39,7 +42,7 @@ private struct LiveFrame: Sendable {
 /// Off at every launch and never saved.
 @MainActor @Observable public final class LiveModeController {
     /// The Hub's voice floor as this iPhone sees it; every other Live mode iPhone sees `idle`.
-    public enum VoiceState: String, Sendable { case idle, listening, thinking, speaking, followUp = "follow_up" }
+    public enum VoiceState: String, Sendable { case idle, listening, thinking, speaking, followUp = "follow_up", announce }
     public static let onMessage = "Live mode on. Say “Jarvis” to talk."
     public static let textModeMessage = "Live mode needs Jarvis in voice mode on the Mac."
     public static let offlineMessage = "Live mode on. Listening starts when the Mac is back."
@@ -139,7 +142,7 @@ private struct LiveFrame: Sendable {
         guard talking != held else { return }
         talking = held
         recordActivity()
-        if held { pauseCapture() } else { _ = startCapture() }
+        if held { pauseCapture(forTalk: true) } else { _ = startCapture() }
     }
 
     public func setForeground(_ value: Bool) {
@@ -283,8 +286,9 @@ private struct LiveFrame: Sendable {
     }
 
     /// Frames captured but not yet sent are dropped: the Talk or the end of Live mode replaces them.
-    private func pauseCapture() {
-        capture.stop(); frames?.finish(); frames = nil
+    private func pauseCapture(forTalk: Bool = false) {
+        if forTalk { capture.pause() } else { capture.stop() }
+        frames?.finish(); frames = nil
         streaming?.cancel(); level = 0
     }
 
@@ -375,6 +379,7 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
 }
 
 /// Captures and plays replies through one engine, with voice processing only while the iPhone's own outputs play (ADR 0032).
+/// Its session activates once, ducking other audio, already in the mode its route needs, and stays active until Live mode stops (ADR 0037).
 @MainActor public final class NativeLiveCaptureSource: LiveCaptureSource {
     private let session: NativeTalkAudioSession
     private let makeEngine: @MainActor (_ voiceProcessing: Bool) throws -> any LiveAudioEngine
@@ -382,6 +387,10 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     private var capturing = false
     /// The route wants the other voice-processing setting once no reply plays on the engine.
     private var rebuildPending = false
+    /// Whether this source activated the session and has not released it yet.
+    private var holdsSession = false
+    /// Set by `pause()`: the engine shuts down but the session stays for the Talk.
+    private var keepsSession = false
     private var frames: (@Sendable (Data) -> Void)?
     private var routeObserver: AnyCancellable?
     private var generation = UUID()
@@ -397,22 +406,27 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     public func start(frames: @escaping @Sendable (Data) -> Void) throws {
         guard !capturing else { throw HubProtocolError.invalidFrame }
         let handler = try Self.makeTapHandler(frames: frames)
+        keepsSession = false
         if let engine {
             // The last capture's engine is still playing a reply, so capture resumes on it.
             try engine.capture(handler)
             self.frames = frames; capturing = true
             return
         }
-        try session.activateLive()
-        do { try build(frames: frames, tap: handler) } catch { shutDown(); throw error }
+        let voiceProcessing: Bool
+        if holdsSession {
+            // The session kept through a Talk is still in the mode its engine needs, so it is read as it is.
+            voiceProcessing = LiveEchoCancellation.wanted(outputs: session.liveOutputs())
+        } else {
+            voiceProcessing = try session.activateLive(); holdsSession = true
+        }
+        do { try build(voiceProcessing: voiceProcessing, frames: frames, tap: handler) } catch { shutDown(); throw error }
         #if os(iOS)
         routeObserver = Self.observeRouteChanges { [weak self] newDevice in self?.routeChanged(newDevice: newDevice) }
         #endif
     }
 
-    /// Reads the route in mode `default`, where voice processing cannot hide AirPods, and starts an engine that suits it.
-    private func build(frames: @escaping @Sendable (Data) -> Void, tap: @escaping AVAudioNodeTapBlock) throws {
-        let voiceProcessing = LiveEchoCancellation.wanted(outputs: session.liveOutputsInDefaultMode())
+    private func build(voiceProcessing: Bool, frames: @escaping @Sendable (Data) -> Void, tap: @escaping AVAudioNodeTapBlock) throws {
         let engine = try makeEngine(voiceProcessing), owner = UUID()
         self.engine = engine; generation = owner
         engine.observeConfigurationChanges { [weak self] in self?.configurationChanged(owner: owner) }
@@ -436,7 +450,9 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
         guard capturing, let frames, let engine else { return }
         rebuildPending = false
         engine.stop(); self.engine = nil
-        do { try build(frames: frames, tap: Self.makeTapHandler(frames: frames)) }
+        // Mode `default` is where voice processing cannot hide AirPods; turning it back on moves the active session to `voiceChat` again.
+        let voiceProcessing = LiveEchoCancellation.wanted(outputs: session.liveOutputsInDefaultMode())
+        do { try build(voiceProcessing: voiceProcessing, frames: frames, tap: Self.makeTapHandler(frames: frames)) }
         catch { shutDown(); onFailure?() }
     }
 
@@ -487,7 +503,18 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
     }
 
     public func stop() {
-        guard capturing, let engine else { return }
+        keepsSession = false
+        if capturing { stopCapturing() } else if engine == nil { releaseSession() }
+    }
+
+    public func pause() {
+        guard capturing else { return }
+        keepsSession = true
+        stopCapturing()
+    }
+
+    private func stopCapturing() {
+        guard let engine else { return }
         capturing = false; frames = nil
         engine.removeTap()
         // A reply playing on this engine keeps it running until the reply stops, so turning Live mode off does not cut it.
@@ -498,6 +525,13 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
         capturing = false; frames = nil; rebuildPending = false; generation = UUID()
         routeObserver?.cancel(); routeObserver = nil
         engine?.stop(); engine = nil
+        // A Talk records on the kept session in whatever mode it has: changing an active session's mode can stop other audio.
+        if !keepsSession { releaseSession() }
+    }
+
+    private func releaseSession() {
+        guard holdsSession else { return }
+        holdsSession = false
         session.releaseLive()
     }
 

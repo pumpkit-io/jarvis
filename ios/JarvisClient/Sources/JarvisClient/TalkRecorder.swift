@@ -12,7 +12,8 @@ import os
 }
 
 /// The audio session setups the app uses; each maps to one category, mode and option set.
-enum AudioSessionSetup: Equatable, Sendable { case recording, playback }
+/// `voiceProcessing` is `recording` in mode `voiceChat`, the mode voice processing would otherwise switch an active session to.
+enum AudioSessionSetup: Equatable, Sendable { case recording, voiceProcessing, playback }
 
 /// An output port as Live mode's echo cancellation sees it.
 enum AudioOutput: Equatable, Sendable { case builtInSpeaker, builtInReceiver, external }
@@ -25,6 +26,8 @@ enum TalkAudioLog {
 /// The seam to `AVAudioSession`, so tests can check which calls a press, a release and a reply make and where they run.
 /// Every call runs on `NativeTalkAudioSession`'s audio queue, never on the main thread.
 protocol AudioSessionDriver: Sendable {
+    /// Sets `setup` on the inactive session without activating it, so its route can be read.
+    func prepare(_ setup: AudioSessionSetup) throws
     /// Sets `setup` and then activates the session, which starts the duck.
     func activate(_ setup: AudioSessionSetup) throws
     /// Deactivates with `notifyOthersOnDeactivation`, which ends the duck and lets an app the session interrupted resume.
@@ -37,14 +40,21 @@ protocol AudioSessionDriver: Sendable {
 }
 
 final class NativeAudioSessionDriver: AudioSessionDriver {
+    func prepare(_ setup: AudioSessionSetup) throws {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        switch setup {
+        case .recording: try session.setCategory(.playAndRecord, mode: .default, options: NativeTalkAudioSession.recordingOptions)
+        case .voiceProcessing: try session.setCategory(.playAndRecord, mode: .voiceChat, options: NativeTalkAudioSession.recordingOptions)
+        case .playback: try session.setCategory(.playback, mode: .spokenAudio, options: NativeTalkAudioSession.playbackOptions)
+        }
+        #endif
+    }
     func activate(_ setup: AudioSessionSetup) throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         let rate = session.sampleRate, buffer = session.ioBufferDuration
-        switch setup {
-        case .recording: try session.setCategory(.playAndRecord, mode: .default, options: NativeTalkAudioSession.recordingOptions)
-        case .playback: try session.setCategory(.playback, mode: .spokenAudio, options: NativeTalkAudioSession.playbackOptions)
-        }
+        try prepare(setup)
         // Asks for the format the hardware already runs, so joining it does not restart other apps' audio at a new one (ADR 0033).
         if rate > 0 { try? session.setPreferredSampleRate(rate) }
         if buffer > 0 { try? session.setPreferredIOBufferDuration(buffer) }
@@ -97,6 +107,11 @@ private final class AudioHardware: @unchecked Sendable {
         try driver.activate(setup)
         active = true
     }
+    /// Reads the route `setup` would get; an active session is read as it is, since changing it could interrupt other audio.
+    func outputs(for setup: AudioSessionSetup) throws -> [AudioOutput] {
+        if !active { try driver.prepare(setup) }
+        return driver.outputs()
+    }
     func outputs() -> [AudioOutput] { driver.outputs() }
     func restoreDefaultMode() { driver.restoreDefaultMode() }
     func describe() -> String { driver.describe() }
@@ -140,12 +155,23 @@ private final class RecordingClaim: @unchecked Sendable {
     /// Waits until the audio queue has run everything given to it so far.
     func drain() { queue.sync {} }
 
-    public func activateLive() throws {
+    /// Activates Live mode's session already in the mode its route needs and answers whether that route wants voice processing.
+    /// Voice processing switching an active, ducking session to `voiceChat` stopped music on the device (ADR 0037).
+    @discardableResult public func activateLive() throws -> Bool {
         guard owner != .recording else { throw HubProtocolError.invalidFrame }
-        try queue.sync { [hardware] in try hardware.activate(.recording) }
+        let voiceProcessing = try queue.sync { [hardware] in
+            let wanted = LiveEchoCancellation.wanted(outputs: try hardware.outputs(for: .recording))
+            do { try hardware.activate(wanted ? .voiceProcessing : .recording) } catch where wanted {
+                // The headers call `duckOthers` valid only in mode `default`; if iOS enforces that, fall back to the old order.
+                TalkAudioLog.log.error("voiceChat refused; activating in mode default")
+                try hardware.activate(.recording)
+            }
+            return wanted
+        }
         live = true
+        return voiceProcessing
     }
-    /// Where Live mode's active session plays now.
+    /// Where Live mode's active session plays now, in its current mode.
     func liveOutputs() -> [AudioOutput] { queue.sync { [hardware] in hardware.outputs() } }
     /// Where Live mode's session plays in mode `default`; call it only with voice processing off, which would put `voiceChat` back.
     func liveOutputsInDefaultMode() -> [AudioOutput] {
