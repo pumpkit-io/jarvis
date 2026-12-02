@@ -379,7 +379,7 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
 }
 
 /// Captures and plays replies through one engine, with voice processing only while the iPhone's own outputs play (ADR 0032).
-/// Its session activates once, ducking other audio, and stays active until Live mode stops, through rebuilds and Talks (ADR 0037).
+/// Its session activates once, ducking other audio, already in the mode its route needs, and stays active until Live mode stops (ADR 0037).
 @MainActor public final class NativeLiveCaptureSource: LiveCaptureSource {
     private let session: NativeTalkAudioSession
     private let makeEngine: @MainActor (_ voiceProcessing: Bool) throws -> any LiveAudioEngine
@@ -413,16 +413,20 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
             self.frames = frames; capturing = true
             return
         }
-        if !holdsSession { try session.activateLive(); holdsSession = true }
-        do { try build(frames: frames, tap: handler) } catch { shutDown(); throw error }
+        let voiceProcessing: Bool
+        if holdsSession {
+            // The session kept through a Talk is still in the mode its engine needs, so it is read as it is.
+            voiceProcessing = LiveEchoCancellation.wanted(outputs: session.liveOutputs())
+        } else {
+            voiceProcessing = try session.activateLive(); holdsSession = true
+        }
+        do { try build(voiceProcessing: voiceProcessing, frames: frames, tap: handler) } catch { shutDown(); throw error }
         #if os(iOS)
         routeObserver = Self.observeRouteChanges { [weak self] newDevice in self?.routeChanged(newDevice: newDevice) }
         #endif
     }
 
-    /// Reads the route in mode `default`, where voice processing cannot hide AirPods, and starts an engine that suits it.
-    private func build(frames: @escaping @Sendable (Data) -> Void, tap: @escaping AVAudioNodeTapBlock) throws {
-        let voiceProcessing = LiveEchoCancellation.wanted(outputs: session.liveOutputsInDefaultMode())
+    private func build(voiceProcessing: Bool, frames: @escaping @Sendable (Data) -> Void, tap: @escaping AVAudioNodeTapBlock) throws {
         let engine = try makeEngine(voiceProcessing), owner = UUID()
         self.engine = engine; generation = owner
         engine.observeConfigurationChanges { [weak self] in self?.configurationChanged(owner: owner) }
@@ -446,7 +450,9 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
         guard capturing, let frames, let engine else { return }
         rebuildPending = false
         engine.stop(); self.engine = nil
-        do { try build(frames: frames, tap: Self.makeTapHandler(frames: frames)) }
+        // Mode `default` is where voice processing cannot hide AirPods; turning it back on moves the active session to `voiceChat` again.
+        let voiceProcessing = LiveEchoCancellation.wanted(outputs: session.liveOutputsInDefaultMode())
+        do { try build(voiceProcessing: voiceProcessing, frames: frames, tap: Self.makeTapHandler(frames: frames)) }
         catch { shutDown(); onFailure?() }
     }
 
@@ -519,8 +525,8 @@ extension NativeSpeechOutput: LiveSpeechOutput {}
         capturing = false; frames = nil; rebuildPending = false; generation = UUID()
         routeObserver?.cancel(); routeObserver = nil
         engine?.stop(); engine = nil
-        // A Talk records on the kept session as on its own, so it leaves the `voiceChat` mode voice processing set.
-        if keepsSession { session.restoreLiveDefaultMode() } else { releaseSession() }
+        // A Talk records on the kept session in whatever mode it has: changing an active session's mode can stop other audio.
+        if !keepsSession { releaseSession() }
     }
 
     private func releaseSession() {
